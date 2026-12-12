@@ -1,0 +1,15 @@
+[package]
+name = "paperust-layout"
+description = "Text layout: line breaking, hyphenation, justification and pagination"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+paperust-fonts.workspace = true
+paperust-hyphen.workspace = true
+paperust-text.workspace = true
+
+[lints]
+workspace = true

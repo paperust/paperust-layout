@@ -1,0 +1,733 @@
+//! Line breaking of one block of text.
+
+use std::collections::VecDeque;
+
+use paperust_fonts::Style;
+use paperust_hyphen::Hyphenator;
+use paperust_text::Codepoints;
+
+use crate::measure::TextMeasure;
+use crate::page::{BlockStyle, LineWord, TextLine};
+
+/// Upper bound on the words laid out in one pass. A longer block is laid out in windows of this
+/// size, so the working memory stays bounded for pathological "paragraphs" such as source files.
+pub const MAX_WORDS_PER_BLOCK: usize = 512;
+
+/// Soft hyphen (U+00AD) in UTF-8. Inside the layout it also marks the first piece of a word
+/// split at a line end, so an interrupted layout can join the pieces again.
+const SOFT_HYPHEN: &[u8] = b"\xC2\xAD";
+
+/// Punctuation that attaches to the previous word without a space.
+const ATTACHING_PUNCTUATION: [&[u8]; 10] =
+    [b".", b",", b"!", b"?", b";", b":", b"\"", b"'", "\u{2019}".as_bytes(), "\u{201D}".as_bytes()];
+
+/// True if the word consists only of attaching punctuation.
+fn is_attaching_punctuation(word: &[u8]) -> bool {
+    let mut rest = word;
+    while !rest.is_empty() {
+        match ATTACHING_PUNCTUATION.iter().find(|mark| rest.starts_with(mark)) {
+            Some(mark) => rest = &rest[mark.len()..],
+            None => return false,
+        }
+    }
+    !word.is_empty()
+}
+
+fn soft_hyphen_positions(word: &[u8]) -> Vec<usize> {
+    word.windows(2).enumerate().filter(|(_, pair)| *pair == SOFT_HYPHEN).map(|(index, _)| index).collect()
+}
+
+fn strip_soft_hyphens(word: &[u8]) -> Vec<u8> {
+    let mut result = Vec::with_capacity(word.len());
+    let mut i = 0;
+    while i < word.len() {
+        if word[i..].starts_with(SOFT_HYPHEN) {
+            i += 2;
+        } else {
+            result.push(word[i]);
+            i += 1;
+        }
+    }
+    result
+}
+
+/// Replaces a trailing split marker with a visible hyphen.
+fn replace_trailing_soft_hyphen(mut word: Vec<u8>) -> Vec<u8> {
+    if word.ends_with(SOFT_HYPHEN) {
+        word.truncate(word.len() - 2);
+        word.push(b'-');
+    }
+    word
+}
+
+/// CJK ideographs, kana, hangul and fullwidth forms: a line may break between any two of them.
+fn is_cjk(cp: u32) -> bool {
+    matches!(
+        cp,
+        0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF | 0x3040..=0x309F | 0x30A0..=0x30FF | 0xAC00..=0xD7AF
+            | 0x2_0000..=0x2_A6DF | 0xFF00..=0xFFEF
+    )
+}
+
+fn push_codepoint(out: &mut Vec<u8>, cp: u32) {
+    // `Codepoints` yields only scalar values.
+    let ch = char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER);
+    out.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+}
+
+#[derive(Debug, Clone)]
+struct Word {
+    text: Vec<u8>,
+    style: Style,
+    /// Index of the `add_word` call the word came from.
+    source: u32,
+}
+
+/// What the layout needs besides the words.
+pub struct LayoutContext<'a> {
+    pub measure: &'a dyn TextMeasure,
+    pub hyphenator: &'a Hyphenator,
+    pub viewport_width: u16,
+}
+
+/// The words of one block (a paragraph, a heading) waiting to be broken into lines.
+///
+/// Lines are taken from the front as they are laid out, so an interrupted layout keeps exactly
+/// the words that have not been emitted yet.
+#[derive(Debug, Clone)]
+pub struct ParsedText {
+    words: VecDeque<Word>,
+    next_source: u32,
+    /// Size of the window an interrupted windowed layout was working on.
+    pending_window_words: usize,
+    style: BlockStyle,
+    indent_level: u8,
+    indent_applied: bool,
+    hyphenation: bool,
+    rtl: bool,
+}
+
+impl ParsedText {
+    pub fn new(style: BlockStyle, indent_level: u8, hyphenation: bool, rtl: bool) -> Self {
+        Self {
+            words: VecDeque::new(),
+            next_source: 0,
+            pending_window_words: 0,
+            style,
+            indent_level,
+            indent_applied: false,
+            hyphenation,
+            rtl,
+        }
+    }
+
+    pub fn set_style(&mut self, style: BlockStyle) {
+        self.style = style;
+    }
+
+    pub fn style(&self) -> BlockStyle {
+        self.style
+    }
+
+    pub fn set_rtl(&mut self, rtl: bool) {
+        self.rtl = rtl;
+    }
+
+    /// Number of words waiting for layout.
+    pub fn len(&self) -> usize {
+        self.words.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.words.is_empty()
+    }
+
+    /// Number of `add_word` calls so far.
+    pub fn source_word_count(&self) -> u32 {
+        self.next_source
+    }
+
+    /// Adds a word. CJK characters become one word each, because a line may break between them.
+    pub fn add_word(&mut self, word: Vec<u8>, style: Style) {
+        if word.is_empty() {
+            return;
+        }
+        let source = self.next_source;
+        self.next_source += 1;
+
+        if !Codepoints::new(&word).any(is_cjk) {
+            self.words.push_back(Word { text: word, style, source });
+            return;
+        }
+
+        let mut run = Vec::new();
+        for cp in Codepoints::new(&word) {
+            if is_cjk(cp) {
+                if !run.is_empty() {
+                    self.words.push_back(Word { text: std::mem::take(&mut run), style, source });
+                }
+                let mut single = Vec::with_capacity(4);
+                push_codepoint(&mut single, cp);
+                self.words.push_back(Word { text: single, style, source });
+            } else {
+                push_codepoint(&mut run, cp);
+            }
+        }
+        if !run.is_empty() {
+            self.words.push_back(Word { text: run, style, source });
+        }
+    }
+
+    /// Joins the pieces of words that an interrupted layout split at line ends.
+    fn rejoin_interrupted_words(&mut self) {
+        let mut index = 0;
+        while index < self.words.len() {
+            if index + 1 < self.words.len() && self.words[index].text.ends_with(SOFT_HYPHEN) {
+                let Some(next) = self.words.remove(index + 1) else { break };
+                let word = &mut self.words[index].text;
+                word.truncate(word.len() - 2);
+                word.extend_from_slice(&next.text);
+                if index + 1 < self.pending_window_words {
+                    self.pending_window_words -= 1;
+                }
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    /// Breaks the block into lines and hands them to `process_line`, removing their words.
+    ///
+    /// With `include_last_line` false the last line stays in the block; a parser uses that while
+    /// the paragraph may still grow. `should_abort` is polled during the work. Returns false if
+    /// the layout was aborted; the words not emitted yet remain and a later call continues.
+    pub fn layout_and_extract_lines(
+        &mut self,
+        context: &LayoutContext,
+        process_line: &mut dyn FnMut(TextLine),
+        include_last_line: bool,
+        should_abort: &mut dyn FnMut() -> bool,
+    ) -> bool {
+        if self.words.is_empty() {
+            return true;
+        }
+        if should_abort() {
+            return false;
+        }
+
+        let page_width = i32::from(context.viewport_width);
+        let space_width = context.measure.space_width();
+
+        self.rejoin_interrupted_words();
+
+        // Windows are cut after the rejoin pass, so no split word straddles a window boundary.
+        if self.pending_window_words != 0 || self.words.len() > MAX_WORDS_PER_BLOCK {
+            return self.layout_in_windows(context, process_line, include_last_line, should_abort);
+        }
+
+        if self.hyphenation && !self.pre_split_oversized_words(context, page_width, should_abort) {
+            return false;
+        }
+
+        let mut widths = self.calculate_word_widths(context);
+        let Some(breaks) = self.line_breaks(context, page_width, space_width, &mut widths, should_abort) else {
+            return false;
+        };
+        if should_abort() {
+            return false;
+        }
+
+        let line_count = if include_last_line { breaks.len() } else { breaks.len().saturating_sub(1) };
+        for index in 0..line_count {
+            if should_abort() {
+                return false;
+            }
+            self.extract_line(index, page_width, space_width, &widths, &breaks, process_line);
+        }
+        true
+    }
+
+    fn layout_in_windows(
+        &mut self,
+        context: &LayoutContext,
+        process_line: &mut dyn FnMut(TextLine),
+        include_last_line: bool,
+        should_abort: &mut dyn FnMut() -> bool,
+    ) -> bool {
+        while !self.words.is_empty() {
+            if should_abort() {
+                return false;
+            }
+
+            let window_size = if self.pending_window_words != 0 {
+                self.pending_window_words
+            } else {
+                MAX_WORDS_PER_BLOCK.min(self.words.len())
+            };
+            let rest = self.words.split_off(window_size.min(self.words.len()));
+            let mut window = ParsedText::new(self.style, self.indent_level, self.hyphenation, self.rtl);
+            window.indent_applied = self.indent_applied;
+            window.words = std::mem::replace(&mut self.words, rest);
+
+            // Only the final window honours `include_last_line`; earlier windows must emit their
+            // last line, or a line in the middle of the paragraph would be dropped.
+            let final_window = self.words.is_empty();
+            let include = if final_window { include_last_line } else { true };
+            let ok = window.layout_and_extract_lines(context, process_line, include, should_abort);
+            self.pending_window_words = if ok { 0 } else { window.words.len() };
+
+            // The indent may not have been consumed if the window was aborted before its first line.
+            self.indent_applied = window.indent_applied;
+
+            // Take back the words the window did not consume: an abort, or a deferred last line.
+            while let Some(word) = window.words.pop_back() {
+                self.words.push_front(word);
+            }
+
+            if !ok {
+                return false;
+            }
+            // The deferred last line of the final window stays for the caller.
+            if final_window {
+                return true;
+            }
+        }
+        true
+    }
+
+    /// Indents the first line with em and en spaces in front of the first word.
+    fn apply_indentation(&mut self) {
+        if self.indent_level == 0 || self.indent_applied || self.style == BlockStyle::Center {
+            return;
+        }
+        let Some(first) = self.words.front_mut() else { return };
+        self.indent_applied = true;
+        let indent: &str = match self.indent_level {
+            2 => "\u{2003}",
+            3 => "\u{2003}\u{2002}",
+            _ => "\u{2002}",
+        };
+        first.text.splice(0..0, indent.bytes());
+    }
+
+    /// Measures every word without its soft hyphens and stores the stripped text.
+    fn calculate_word_widths(&mut self, context: &LayoutContext) -> Vec<u16> {
+        self.apply_indentation();
+        self.words
+            .iter_mut()
+            .map(|word| {
+                word.text = strip_soft_hyphens(&word.text);
+                context.measure.text_width(&word.text, word.style) as u16
+            })
+            .collect()
+    }
+
+    /// Greedy line breaking: fills each line and, when the next word does not fit, tries to
+    /// split it so that its beginning still fits. Returns the index after the last word of each
+    /// line, or `None` if aborted.
+    fn line_breaks(
+        &mut self,
+        context: &LayoutContext,
+        page_width: i32,
+        space_width: i32,
+        widths: &mut Vec<u16>,
+        should_abort: &mut dyn FnMut() -> bool,
+    ) -> Option<Vec<usize>> {
+        let mut breaks = Vec::new();
+        // The first word of a line has no space before it.
+        let mut line_width = -space_width;
+        let mut index = 0;
+        while index < widths.len() {
+            if index.is_multiple_of(200) && should_abort() {
+                return None;
+            }
+            let word_width = i32::from(widths[index]);
+            if line_width + word_width + space_width > page_width && line_width > 0 {
+                let remaining = page_width - line_width - space_width;
+                if remaining > 0 && self.try_split_word_for_line_end(context, remaining, index, widths) {
+                    // The first piece ends this line; the rest starts the next one.
+                    breaks.push(index + 1);
+                    line_width = -space_width;
+                } else {
+                    breaks.push(index);
+                    line_width = word_width;
+                }
+            } else {
+                line_width += word_width + space_width;
+            }
+            index += 1;
+        }
+        breaks.push(widths.len());
+        Some(breaks)
+    }
+
+    /// Splits the word at `index` at the rightmost break point whose first piece, with a hyphen,
+    /// fits into `remaining_width`.
+    fn try_split_word_for_line_end(
+        &mut self,
+        context: &LayoutContext,
+        remaining_width: i32,
+        index: usize,
+        widths: &mut Vec<u16>,
+    ) -> bool {
+        if !self.hyphenation {
+            return false;
+        }
+        let (word, style, source) = {
+            let word = &self.words[index];
+            (word.text.clone(), word.style, word.source)
+        };
+        for info in context.hyphenator.break_offsets(&word, false).iter().rev() {
+            let mut prefix = word[..info.byte_offset].to_vec();
+            let prefix_width = if info.inserts_hyphen {
+                let mut shown = prefix.clone();
+                shown.push(b'-');
+                context.measure.text_width(&shown, style)
+            } else {
+                context.measure.text_width(&prefix, style)
+            };
+            if prefix_width > remaining_width {
+                continue;
+            }
+            // Mark the piece instead of adding a visible hyphen, so an interrupted layout can
+            // join the pieces again.
+            if info.inserts_hyphen {
+                prefix.extend_from_slice(SOFT_HYPHEN);
+            }
+            let suffix = word[info.byte_offset..].to_vec();
+            let suffix_width = context.measure.text_width(&suffix, style);
+            self.words[index].text = prefix;
+            self.words.insert(index + 1, Word { text: suffix, style, source });
+            widths[index] = prefix_width as u16;
+            widths.insert(index + 1, suffix_width as u16);
+            return true;
+        }
+        false
+    }
+
+    /// Positions the words of one line, removes them from the block and emits the line.
+    fn extract_line(
+        &mut self,
+        break_index: usize,
+        page_width: i32,
+        space_width: i32,
+        widths: &[u16],
+        breaks: &[usize],
+        process_line: &mut dyn FnMut(TextLine),
+    ) {
+        let line_break = breaks[break_index];
+        let last_break = if break_index > 0 { breaks[break_index - 1] } else { 0 };
+        let word_count = line_break - last_break;
+        if word_count == 0 {
+            return;
+        }
+        let line_widths = &widths[last_break..line_break];
+
+        // Punctuation that attaches to the previous word does not open a gap.
+        let width_sum: i32 = line_widths.iter().map(|width| i32::from(*width)).sum();
+        let gap_count =
+            self.words.iter().take(word_count).skip(1).filter(|word| !is_attaching_punctuation(&word.text)).count()
+                as i32;
+        let spare_space = page_width - width_sum;
+        let is_last_line = break_index == breaks.len() - 1;
+        let spacing = if self.style == BlockStyle::Justified && !is_last_line && gap_count >= 1 {
+            spare_space / gap_count
+        } else {
+            space_width
+        };
+
+        // Right-to-left text defaults to right alignment.
+        let style = if self.rtl && self.style == BlockStyle::Left { BlockStyle::Right } else { self.style };
+
+        let line: Vec<Word> = self.words.drain(..word_count).collect();
+        let source_first = line[0].source;
+        let source_last = line[word_count - 1].source;
+        let attaches: Vec<bool> = line.iter().map(|word| is_attaching_punctuation(&word.text)).collect();
+        let gap_after = |index: usize| if index + 1 < word_count && attaches[index + 1] { 0 } else { spacing };
+
+        let mut words = Vec::with_capacity(word_count);
+        if self.rtl {
+            let mut x = page_width;
+            if style == BlockStyle::Center {
+                x -= (spare_space - gap_count * spacing).max(0) / 2;
+            }
+            for (index, word) in line.into_iter().enumerate() {
+                x = (x - i32::from(line_widths[index])).max(0);
+                words.push(LineWord { text: replace_trailing_soft_hyphen(word.text), x: x as u16, style: word.style });
+                x -= gap_after(index);
+            }
+        } else {
+            let free_space = (spare_space - gap_count * space_width).max(0);
+            let mut x = match style {
+                BlockStyle::Right => free_space,
+                BlockStyle::Center => free_space / 2,
+                BlockStyle::Justified | BlockStyle::Left => 0,
+            };
+            for (index, word) in line.into_iter().enumerate() {
+                let text = replace_trailing_soft_hyphen(word.text);
+                words.push(LineWord { text, x: x.min(page_width) as u16, style: word.style });
+                x += i32::from(line_widths[index]) + gap_after(index);
+            }
+        }
+
+        process_line(TextLine { words, style, source_first, source_last });
+    }
+
+    /// Splits words wider than the page into pieces that fit: at their soft hyphens if they have
+    /// any, otherwise at hyphenation points, falling back to arbitrary points.
+    fn pre_split_oversized_words(
+        &mut self,
+        context: &LayoutContext,
+        page_width: i32,
+        should_abort: &mut dyn FnMut() -> bool,
+    ) -> bool {
+        let fits = |text: &[u8], style: Style| context.measure.text_width(text, style) <= page_width;
+        let mut index = 0;
+        let mut visited = 0usize;
+        while index < self.words.len() {
+            visited += 1;
+            if visited.is_multiple_of(50) && should_abort() {
+                return false;
+            }
+
+            let (word, style, source) = {
+                let word = &self.words[index];
+                (word.text.clone(), word.style, word.source)
+            };
+            if fits(&strip_soft_hyphens(&word), style) {
+                index += 1;
+                continue;
+            }
+
+            let mut fragments: Vec<Vec<u8>> = Vec::new();
+            if soft_hyphen_positions(&word).is_empty() {
+                // Patterns need the whole word, so the break points are computed once.
+                let breaks = context.hyphenator.break_offsets(&word, true);
+                if !breaks.is_empty() {
+                    let mut start = 0;
+                    loop {
+                        let remaining = &word[start..];
+                        if fits(remaining, style) {
+                            fragments.push(remaining.to_vec());
+                            break;
+                        }
+                        // The rightmost break whose piece, with its hyphen, fits.
+                        let best = breaks.iter().rev().filter(|info| info.byte_offset > start).find_map(|info| {
+                            let mut piece = word[start..info.byte_offset].to_vec();
+                            if info.inserts_hyphen {
+                                piece.push(b'-');
+                            }
+                            fits(&piece, style).then_some((piece, info.byte_offset))
+                        });
+                        let Some((piece, offset)) = best else {
+                            fragments.push(remaining.to_vec());
+                            break;
+                        };
+                        fragments.push(piece);
+                        start = offset;
+                    }
+                }
+            } else {
+                let mut remaining = word.clone();
+                // The limit guards against a split that makes no progress.
+                for _ in 0..100 {
+                    if fits(&strip_soft_hyphens(&remaining), style) {
+                        fragments.push(remaining);
+                        break;
+                    }
+                    let prefix_at = |position: usize| {
+                        let mut prefix = strip_soft_hyphens(&remaining[..position]);
+                        prefix.push(b'-');
+                        prefix
+                    };
+                    let best = soft_hyphen_positions(&remaining)
+                        .into_iter()
+                        .rev()
+                        .find(|position| fits(&prefix_at(*position), style));
+                    let Some(position) = best else {
+                        fragments.push(remaining);
+                        break;
+                    };
+                    fragments.push(prefix_at(position));
+                    // The rest keeps its soft hyphens for further splitting.
+                    let suffix = remaining[position + 2..].to_vec();
+                    if suffix.is_empty() {
+                        break;
+                    }
+                    remaining = suffix;
+                }
+            }
+
+            if fragments.is_empty() {
+                index += 1;
+                continue;
+            }
+            let count = fragments.len();
+            let mut fragments = fragments.into_iter();
+            if let Some(first) = fragments.next() {
+                self.words[index].text = first;
+            }
+            for (offset, text) in fragments.enumerate() {
+                self.words.insert(index + 1 + offset, Word { text, style, source });
+            }
+            index += count;
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every byte is 10 pixels wide; a space is 10 pixels.
+    struct FixedMeasure;
+
+    impl TextMeasure for FixedMeasure {
+        fn text_width(&self, text: &[u8], _style: Style) -> i32 {
+            Codepoints::new(text).count() as i32 * 10
+        }
+
+        fn space_width(&self) -> i32 {
+            10
+        }
+
+        fn line_height(&self) -> i32 {
+            20
+        }
+    }
+
+    fn layout(block: &mut ParsedText, width: u16, hyphenator: &Hyphenator, include_last: bool) -> Vec<TextLine> {
+        let context = LayoutContext { measure: &FixedMeasure, hyphenator, viewport_width: width };
+        let mut lines = Vec::new();
+        assert!(block.layout_and_extract_lines(&context, &mut |line| lines.push(line), include_last, &mut || false));
+        lines
+    }
+
+    fn block(style: BlockStyle, words: &str) -> ParsedText {
+        let mut block = ParsedText::new(style, 0, true, false);
+        for word in words.split_whitespace() {
+            block.add_word(word.as_bytes().to_vec(), Style::Regular);
+        }
+        block
+    }
+
+    fn texts(lines: &[TextLine]) -> Vec<String> {
+        lines
+            .iter()
+            .map(|line| {
+                line.words
+                    .iter()
+                    .map(|word| String::from_utf8_lossy(&word.text).into_owned())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fills_lines_greedily() {
+        let mut block = block(BlockStyle::Left, "aaa bbb ccc ddd");
+        // 80 px: "aaa bbb" is 70 px, a third word does not fit.
+        let lines = layout(&mut block, 80, &Hyphenator::new(), true);
+        assert_eq!(texts(&lines), ["aaa bbb", "ccc ddd"]);
+        assert_eq!(lines[0].words.iter().map(|word| word.x).collect::<Vec<_>>(), [0, 40]);
+        assert!(block.is_empty());
+    }
+
+    #[test]
+    fn justifies_all_but_the_last_line() {
+        let mut block = block(BlockStyle::Justified, "aaa bbb ccc ddd");
+        let lines = layout(&mut block, 100, &Hyphenator::new(), true);
+        // First line: 60 px of words, one gap gets the remaining 40 px.
+        assert_eq!(lines[0].words.iter().map(|word| word.x).collect::<Vec<_>>(), [0, 70]);
+        assert_eq!(lines[1].words.iter().map(|word| word.x).collect::<Vec<_>>(), [0, 40]);
+    }
+
+    #[test]
+    fn centres_and_right_aligns() {
+        let mut centred = block(BlockStyle::Center, "aaa");
+        assert_eq!(layout(&mut centred, 100, &Hyphenator::new(), true)[0].words[0].x, 35);
+        let mut right = block(BlockStyle::Right, "aaa");
+        assert_eq!(layout(&mut right, 100, &Hyphenator::new(), true)[0].words[0].x, 70);
+    }
+
+    #[test]
+    fn punctuation_attaches_without_a_gap() {
+        let mut block = block(BlockStyle::Left, "aaa , bbb");
+        let lines = layout(&mut block, 200, &Hyphenator::new(), true);
+        assert_eq!(lines[0].words.iter().map(|word| word.x).collect::<Vec<_>>(), [0, 30, 50]);
+    }
+
+    #[test]
+    fn hyphenates_at_the_line_end() {
+        let mut block = block(BlockStyle::Left, "the hyphenation");
+        // 110 px: "the" (30) + space + "hyphen-" (70) fits; the whole word does not.
+        let lines = layout(&mut block, 110, &Hyphenator::for_language("en"), true);
+        assert_eq!(texts(&lines), ["the hyphen-", "ation"]);
+        // Both pieces come from the second source word.
+        assert_eq!((lines[0].source_first, lines[0].source_last, lines[1].source_first), (0, 1, 1));
+    }
+
+    #[test]
+    fn splits_words_wider_than_the_page() {
+        let mut block = block(BlockStyle::Left, "abcdefghijklmnop");
+        let lines = layout(&mut block, 60, &Hyphenator::new(), true);
+        // Without patterns the fallback breaks anywhere; each piece with its hyphen fits 60 px.
+        assert_eq!(texts(&lines), ["abcde-", "fghij-", "klmnop"]);
+    }
+
+    #[test]
+    fn keeps_the_last_line_when_asked() {
+        let mut block = block(BlockStyle::Left, "aaa bbb ccc");
+        let lines = layout(&mut block, 80, &Hyphenator::new(), false);
+        assert_eq!(texts(&lines), ["aaa bbb"]);
+        assert_eq!(block.len(), 1);
+    }
+
+    #[test]
+    fn interrupted_layout_rejoins_split_words() {
+        let hyphenator = Hyphenator::for_language("en");
+        let context = LayoutContext { measure: &FixedMeasure, hyphenator: &hyphenator, viewport_width: 110 };
+        let mut block = block(BlockStyle::Left, "the hyphenation");
+        let mut lines = Vec::new();
+        let mut polls = 0;
+        // Abort after the breaks are computed, before any line is extracted.
+        let finished = block.layout_and_extract_lines(&context, &mut |line| lines.push(line), true, &mut || {
+            polls += 1;
+            polls > 2
+        });
+        assert!(!finished);
+        assert!(lines.is_empty());
+        let lines = layout(&mut block, 110, &hyphenator, true);
+        assert_eq!(texts(&lines), ["the hyphen-", "ation"]);
+    }
+
+    #[test]
+    fn cjk_characters_are_separate_words() {
+        let mut block = ParsedText::new(BlockStyle::Left, 0, true, false);
+        block.add_word("ab中文c".as_bytes().to_vec(), Style::Regular);
+        assert_eq!(block.len(), 4);
+        assert_eq!(block.source_word_count(), 1);
+    }
+
+    #[test]
+    fn long_blocks_are_laid_out_in_windows() {
+        let text = "aaa ".repeat(MAX_WORDS_PER_BLOCK + 300);
+        let mut windowed = block(BlockStyle::Justified, &text);
+        let lines = layout(&mut windowed, 150, &Hyphenator::new(), true);
+        assert_eq!(lines.iter().map(|line| line.words.len()).sum::<usize>(), MAX_WORDS_PER_BLOCK + 300);
+        assert!(windowed.is_empty());
+    }
+
+    #[test]
+    fn indents_the_first_line_once() {
+        let mut block = ParsedText::new(BlockStyle::Left, 2, true, false);
+        for word in ["aaa", "bbb", "ccc"] {
+            block.add_word(word.as_bytes().to_vec(), Style::Regular);
+        }
+        let lines = layout(&mut block, 80, &Hyphenator::new(), true);
+        assert_eq!(lines[0].words[0].text, "\u{2003}aaa".as_bytes());
+        assert_eq!(lines[1].words[0].text, b"ccc");
+    }
+}

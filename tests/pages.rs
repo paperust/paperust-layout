@@ -1,0 +1,112 @@
+//! Compares pagination with the C++ firmware.
+//!
+//! `testdata/golden/pages/*.txt` are dumps of the `reader-test` tool of the C++ project for the
+//! books in `testdata/books` (`just oracle golden`). The tool measures words by glyph advances,
+//! so the test uses the same width mode.
+
+use std::fmt::Write as _;
+use std::path::PathBuf;
+
+use paperust_fonts::{FontFamily, Style, builtin};
+use paperust_layout::{
+    BlockStyle, ContentParser, FontMeasure, Page, PageElement, PlainTextParser, RenderConfig, WidthMode,
+};
+use paperust_text::Codepoints;
+
+fn testdata(path: &str) -> PathBuf {
+    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata")).join(path)
+}
+
+fn reader_family() -> &'static FontFamily<'static> {
+    &builtin::families().iter().find(|(id, _)| *id == builtin::READER_SMALL).expect("reader font").1
+}
+
+/// The configuration `reader-test` uses: the X4 portrait viewport with a status bar.
+fn config() -> RenderConfig {
+    RenderConfig {
+        font_id: builtin::READER_SMALL,
+        line_compression: 1.0,
+        indent_level: 0,
+        spacing_level: 1,
+        paragraph_alignment: BlockStyle::Justified,
+        hyphenation: true,
+        show_images: false,
+        viewport_width: 464,
+        viewport_height: 765,
+    }
+}
+
+/// Formats pages like `dumpPages` of `reader-test`: every word followed by a space, characters
+/// without a glyph as `?`.
+fn dump(pages: &[Page], family: &FontFamily) -> String {
+    let mut out = String::new();
+    for (index, page) in pages.iter().enumerate() {
+        writeln!(out, "    --- Page {index} ---").unwrap();
+        for PageElement::Line { line, .. } in &page.elements {
+            for word in &line.words {
+                for cp in Codepoints::new(&word.text) {
+                    let shown = if family.glyph(cp, Style::Regular).is_some() { char::from_u32(cp) } else { None };
+                    out.push(shown.unwrap_or('?'));
+                }
+                out.push(' ');
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// The page lines of a golden dump, without the header and summary lines of the tool.
+fn golden_pages(name: &str, prefix: &str) -> String {
+    let path = testdata("golden/pages").join(name);
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+    text.lines().filter(|line| !line.starts_with(prefix)).fold(String::new(), |mut out, line| {
+        out.push_str(line);
+        out.push('\n');
+        out
+    })
+}
+
+/// Parses a text file in batches as the page cache does: five pages at a time, fifty once the
+/// cache holds thirty pages.
+fn paginate_txt(path: PathBuf, first_batch: u32) -> Vec<Page> {
+    let family = reader_family();
+    let measure = FontMeasure::new(family, WidthMode::AdvanceSum);
+    let mut parser = PlainTextParser::new(path, config());
+    let mut pages = Vec::new();
+    let mut batch = first_batch;
+    while parser.has_more_content() {
+        let before = pages.len();
+        let ok = parser.parse_pages(&measure, &mut |page| pages.push(page), batch, &mut || false);
+        assert!(ok, "parse failed after {} pages", pages.len());
+        assert!(pages.len() > before || !parser.has_more_content(), "no progress after {} pages", pages.len());
+        if batch != 0 {
+            batch = if pages.len() >= 30 { 50 } else { 5 };
+        }
+    }
+    pages
+}
+
+fn assert_same(actual: &str, expected: &str) {
+    let mismatch = actual.lines().zip(expected.lines()).enumerate().find(|(_, (a, e))| a != e);
+    if let Some((line, (ours, theirs))) = mismatch {
+        panic!("line {} differs\n  rust: {ours:?}\n  c++:  {theirs:?}", line + 1);
+    }
+    assert_eq!(actual.lines().count(), expected.lines().count(), "number of lines");
+}
+
+#[test]
+fn txt_pages_match_cpp() {
+    let pages = paginate_txt(testdata("books/reference.txt"), 5);
+    assert_same(&dump(&pages, reader_family()), &golden_pages("reference.txt.txt", "TXT:"));
+}
+
+#[test]
+fn batch_size_does_not_change_pages() {
+    let batched = paginate_txt(testdata("books/reference.txt"), 5);
+    let unlimited = paginate_txt(testdata("books/reference.txt"), 0);
+    let single = paginate_txt(testdata("books/reference.txt"), 1);
+    assert_eq!(batched.len(), unlimited.len());
+    assert_eq!(batched, unlimited);
+    assert_eq!(dump(&single, reader_family()), dump(&unlimited, reader_family()));
+}
