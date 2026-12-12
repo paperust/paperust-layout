@@ -33,6 +33,31 @@ fn is_attaching_punctuation(word: &[u8]) -> bool {
     !word.is_empty()
 }
 
+/// The rightmost of `count` break candidates, in ascending order, that `exact` accepts, scanning
+/// down from the right as the C++ layout does, but starting only where `bound` still holds.
+///
+/// `bound(i)` is a cheap necessary condition for candidate `i` that holds for a leading run of
+/// candidates: "the piece fits even without its hyphen". Widths that only grow with the piece
+/// make it so, which is exact for the advance-sum measure; candidates right of that run cannot
+/// pass `exact`, so skipping them changes nothing. A binary search finds the run's end, so a
+/// word of n candidates costs log n measurements instead of n.
+fn rightmost_fit<T>(
+    count: usize,
+    bound: impl Fn(usize) -> bool,
+    mut exact: impl FnMut(usize) -> Option<T>,
+) -> Option<T> {
+    let (mut low, mut high) = (0, count);
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if bound(middle) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    (0..low).rev().find_map(&mut exact)
+}
+
 fn soft_hyphen_positions(word: &[u8]) -> Vec<usize> {
     word.windows(2).enumerate().filter(|(_, pair)| *pair == SOFT_HYPHEN).map(|(index, _)| index).collect()
 }
@@ -377,32 +402,36 @@ impl ParsedText {
             let word = &self.words[index];
             (word.text.clone(), word.style, word.source)
         };
-        for info in context.hyphenator.break_offsets(&word, false).iter().rev() {
-            let mut prefix = word[..info.byte_offset].to_vec();
-            let prefix_width = if info.inserts_hyphen {
-                let mut shown = prefix.clone();
-                shown.push(b'-');
-                context.measure.text_width(&shown, style)
-            } else {
-                context.measure.text_width(&prefix, style)
-            };
-            if prefix_width > remaining_width {
-                continue;
-            }
-            // Mark the piece instead of adding a visible hyphen, so an interrupted layout can
-            // join the pieces again.
-            if info.inserts_hyphen {
-                prefix.extend_from_slice(SOFT_HYPHEN);
-            }
-            let suffix = word[info.byte_offset..].to_vec();
-            let suffix_width = context.measure.text_width(&suffix, style);
-            self.words[index].text = prefix;
-            self.words.insert(index + 1, Word { text: suffix, style, source });
-            widths[index] = prefix_width as u16;
-            widths.insert(index + 1, suffix_width as u16);
-            return true;
+        let breaks = context.hyphenator.break_offsets(&word, false);
+        let fitting = rightmost_fit(
+            breaks.len(),
+            |i| context.measure.text_width(&word[..breaks[i].byte_offset], style) <= remaining_width,
+            |i| {
+                let info = breaks[i];
+                let prefix_width = if info.inserts_hyphen {
+                    let mut shown = word[..info.byte_offset].to_vec();
+                    shown.push(b'-');
+                    context.measure.text_width(&shown, style)
+                } else {
+                    context.measure.text_width(&word[..info.byte_offset], style)
+                };
+                (prefix_width <= remaining_width).then_some((info, prefix_width))
+            },
+        );
+        let Some((info, prefix_width)) = fitting else { return false };
+        let mut prefix = word[..info.byte_offset].to_vec();
+        // Mark the piece instead of adding a visible hyphen, so an interrupted layout can join
+        // the pieces again.
+        if info.inserts_hyphen {
+            prefix.extend_from_slice(SOFT_HYPHEN);
         }
-        false
+        let suffix = word[info.byte_offset..].to_vec();
+        let suffix_width = context.measure.text_width(&suffix, style);
+        self.words[index].text = prefix;
+        self.words.insert(index + 1, Word { text: suffix, style, source });
+        widths[index] = prefix_width as u16;
+        widths.insert(index + 1, suffix_width as u16);
+        true
     }
 
     /// Positions the words of one line, removes them from the block and emits the line.
@@ -512,13 +541,19 @@ impl ParsedText {
                             break;
                         }
                         // The rightmost break whose piece, with its hyphen, fits.
-                        let best = breaks.iter().rev().filter(|info| info.byte_offset > start).find_map(|info| {
-                            let mut piece = word[start..info.byte_offset].to_vec();
-                            if info.inserts_hyphen {
-                                piece.push(b'-');
-                            }
-                            fits(&piece, style).then_some((piece, info.byte_offset))
-                        });
+                        let ahead = &breaks[breaks.partition_point(|info| info.byte_offset <= start)..];
+                        let best = rightmost_fit(
+                            ahead.len(),
+                            |i| fits(&word[start..ahead[i].byte_offset], style),
+                            |i| {
+                                let info = ahead[i];
+                                let mut piece = word[start..info.byte_offset].to_vec();
+                                if info.inserts_hyphen {
+                                    piece.push(b'-');
+                                }
+                                fits(&piece, style).then_some((piece, info.byte_offset))
+                            },
+                        );
                         let Some((piece, offset)) = best else {
                             fragments.push(remaining.to_vec());
                             break;
@@ -540,10 +575,12 @@ impl ParsedText {
                         prefix.push(b'-');
                         prefix
                     };
-                    let best = soft_hyphen_positions(&remaining)
-                        .into_iter()
-                        .rev()
-                        .find(|position| fits(&prefix_at(*position), style));
+                    let positions = soft_hyphen_positions(&remaining);
+                    let best = rightmost_fit(
+                        positions.len(),
+                        |i| fits(&strip_soft_hyphens(&remaining[..positions[i]]), style),
+                        |i| fits(&prefix_at(positions[i]), style).then_some(positions[i]),
+                    );
                     let Some(position) = best else {
                         fragments.push(remaining);
                         break;
@@ -657,6 +694,83 @@ mod tests {
         let mut block = block(BlockStyle::Left, "aaa , bbb");
         let lines = layout(&mut block, 200, &Hyphenator::new(), true);
         assert_eq!(lines[0].words.iter().map(|word| word.x).collect::<Vec<_>>(), [0, 30, 50]);
+    }
+
+    /// Advance-sum widths with a varying advance per letter, counting the measurements.
+    struct CountingMeasure(std::cell::Cell<usize>);
+
+    impl TextMeasure for CountingMeasure {
+        fn text_width(&self, text: &[u8], _style: Style) -> i32 {
+            self.0.set(self.0.get() + 1);
+            Codepoints::new(text).map(|cp| 6 + (cp % 7) as i32).sum()
+        }
+
+        fn space_width(&self) -> i32 {
+            5
+        }
+
+        fn line_height(&self) -> i32 {
+            20
+        }
+    }
+
+    /// The pieces a plain right-to-left scan over every break gives, as the C++ layout does.
+    fn linear_pieces(word: &[u8], width: i32, hyphenator: &Hyphenator) -> Vec<Vec<u8>> {
+        let measure = CountingMeasure(std::cell::Cell::new(0));
+        let breaks = hyphenator.break_offsets(word, true);
+        let (mut pieces, mut start) = (Vec::new(), 0);
+        loop {
+            if measure.text_width(&word[start..], Style::Regular) <= width {
+                pieces.push(word[start..].to_vec());
+                return pieces;
+            }
+            let best = breaks.iter().rev().filter(|info| info.byte_offset > start).find_map(|info| {
+                let mut piece = word[start..info.byte_offset].to_vec();
+                if info.inserts_hyphen {
+                    piece.push(b'-');
+                }
+                (measure.text_width(&piece, Style::Regular) <= width).then_some((piece, info.byte_offset))
+            });
+            let Some((piece, offset)) = best else {
+                pieces.push(word[start..].to_vec());
+                return pieces;
+            };
+            pieces.push(piece);
+            start = offset;
+        }
+    }
+
+    #[test]
+    fn long_words_split_as_a_full_scan_does_with_few_measurements() {
+        let measure = CountingMeasure(std::cell::Cell::new(0));
+        let words: [&[u8]; 4] = [
+            &[b'a'; 200],
+            "противогосударственный-антиконституционный-сверхъестественный".as_bytes(),
+            b"internationalization-counterrevolutionary-incomprehensibilities",
+            "ааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа".as_bytes(),
+        ];
+        for language in ["en", "ru"] {
+            let hyphenator = Hyphenator::for_language(language);
+            for word in words {
+                for width in [60, 97, 150, 233] {
+                    let mut block = ParsedText::new(BlockStyle::Left, 0, true, false);
+                    block.add_word(word.to_vec(), Style::Regular);
+                    let context = LayoutContext { measure: &measure, hyphenator: &hyphenator, viewport_width: width };
+                    measure.0.set(0);
+                    let mut lines = Vec::new();
+                    assert!(
+                        block.layout_and_extract_lines(&context, &mut |line| lines.push(line), true, &mut || false)
+                    );
+                    let measured = measure.0.get();
+                    let got: Vec<Vec<u8>> =
+                        lines.iter().flat_map(|line| line.words.iter().map(|word| word.text.clone())).collect();
+                    let expected = linear_pieces(word, i32::from(width), &hyphenator);
+                    assert_eq!(got, expected, "{language}, width {width}: {}", String::from_utf8_lossy(word));
+                    // A full scan measures every candidate of every piece: thousands for 200 letters.
+                    assert!(measured <= 40 * lines.len() + 40, "{measured} measurements for {} lines", lines.len());
+                }
+            }
+        }
     }
 
     #[test]

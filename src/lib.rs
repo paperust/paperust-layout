@@ -22,4 +22,4 @@ pub use measure::{FontMeasure, TextMeasure, WidthMode};
 pub use page::{BlockStyle, LineWord, Page, PageElement, TextLine};
 pub use page_store::PageStore;
 pub use parsed_text::{LayoutContext, MAX_WORDS_PER_BLOCK, ParsedText};
-pub use plain_text::PlainTextParser;
+pub use plain_text::{PlainTextParser, text_hyphenator};

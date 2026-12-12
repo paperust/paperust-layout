@@ -30,6 +30,7 @@ fn config() -> RenderConfig {
         spacing_level: 1,
         paragraph_alignment: BlockStyle::Justified,
         hyphenation: true,
+        plain_text_hyphenation: false,
         show_images: false,
         viewport_width: 464,
         viewport_height: 765,
@@ -70,9 +71,13 @@ fn golden_pages(name: &str, prefix: &str) -> String {
 /// Parses a text file in batches as the page cache does: five pages at a time, fifty once the
 /// cache holds thirty pages.
 fn paginate_txt(path: PathBuf, first_batch: u32) -> Vec<Page> {
+    paginate_txt_with(path, first_batch, config())
+}
+
+fn paginate_txt_with(path: PathBuf, first_batch: u32, config: RenderConfig) -> Vec<Page> {
     let family = reader_family();
     let measure = FontMeasure::new(family, WidthMode::AdvanceSum);
-    let mut parser = PlainTextParser::new(path, config());
+    let mut parser = PlainTextParser::new(path, config);
     let mut pages = Vec::new();
     let mut batch = first_batch;
     while parser.has_more_content() {
@@ -109,4 +114,17 @@ fn batch_size_does_not_change_pages() {
     assert_eq!(batched.len(), unlimited.len());
     assert_eq!(batched, unlimited);
     assert_eq!(dump(&single, reader_family()), dump(&unlimited, reader_family()));
+}
+
+#[test]
+fn detected_language_hyphenates_without_adding_pages() {
+    let hyphenated = RenderConfig { plain_text_hyphenation: true, ..config() };
+    let plain = paginate_txt(testdata("books/reference.txt"), 0);
+    let with_patterns = paginate_txt_with(testdata("books/reference.txt"), 0, hyphenated.clone());
+    assert!(with_patterns.len() <= plain.len(), "{} pages with patterns, {} without", with_patterns.len(), plain.len());
+    let (plain, with_patterns) = (dump(&plain, reader_family()), dump(&with_patterns, reader_family()));
+    assert_ne!(plain, with_patterns, "English patterns must change some line breaks");
+
+    let single = paginate_txt_with(testdata("books/reference.txt"), 1, hyphenated);
+    assert_eq!(dump(&single, reader_family()), with_patterns, "the batch size must not matter");
 }

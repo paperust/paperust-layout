@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use paperust_fonts::Style;
 use paperust_hyphen::Hyphenator;
-use paperust_text::{Codepoints, normalize_nfc};
+use paperust_text::{Codepoints, LANGUAGE_SAMPLE_BYTES, detect_language, normalize_nfc};
 
 use crate::config::RenderConfig;
 use crate::content::ContentParser;
@@ -29,6 +29,32 @@ fn is_arabic_word(word: &[u8]) -> bool {
     Codepoints::new(word)
         .find(|cp| *cp >= 0x80)
         .is_some_and(|cp| matches!(cp, 0x0600..=0x06FF | 0x0750..=0x077F | 0xFB50..=0xFDFF | 0xFE70..=0xFEFE))
+}
+
+/// The hyphenator for a file without markup, chosen by the letters at its start.
+///
+/// `sample` is the start of the file after any byte order mark, in `encoding`. Without
+/// `plain_text_hyphenation` or `hyphenation` in the config only explicit hyphens break words.
+pub fn text_hyphenator(config: &RenderConfig, encoding: Encoding, sample: &[u8]) -> Hyphenator {
+    if !(config.hyphenation && config.plain_text_hyphenation) {
+        return Hyphenator::new();
+    }
+    let sample = &sample[..sample.len().min(LANGUAGE_SAMPLE_BYTES)];
+    let language = if encoding == Encoding::Utf8 {
+        detect_language(sample)
+    } else {
+        // A decoded byte takes at most three UTF-8 bytes.
+        let mut utf8 = Vec::with_capacity(sample.len() * 3);
+        for byte in sample {
+            match encoding.decode_high(*byte) {
+                Some(ch) => utf8.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes()),
+                None if *byte < 0x80 => utf8.push(*byte),
+                None => {}
+            }
+        }
+        detect_language(&utf8)
+    };
+    language.map_or_else(Hyphenator::new, Hyphenator::for_language)
 }
 
 /// The page being filled during one `parse_pages` call.
@@ -72,6 +98,8 @@ pub struct PlainTextParser {
     has_more: bool,
     rtl: bool,
     encoding: Encoding,
+    /// Chosen when the file is first read; the same for every batch.
+    hyphenator: Hyphenator,
     // State carried from one batch to the next.
     pending_block: Option<ParsedText>,
     pending_spacing: i32,
@@ -90,6 +118,7 @@ impl PlainTextParser {
             has_more: true,
             rtl: false,
             encoding: Encoding::Utf8,
+            hyphenator: Hyphenator::new(),
             pending_block: None,
             pending_spacing: 0,
             pending_saw_newline: false,
@@ -172,14 +201,11 @@ impl ContentParser for PlainTextParser {
         max_pages: u32,
         should_abort: &mut dyn FnMut() -> bool,
     ) -> bool {
-        // Text files carry no language, so only explicit hyphens and oversized words break.
-        let hyphenator = &Hyphenator::new();
         let Ok(mut file) = File::open(&self.path) else { return false };
         self.file_size = file.metadata().map_or(0, |meta| meta.len());
 
         let line_height = self.config.line_height(measure.line_height());
         let spacing = self.config.paragraph_spacing(line_height);
-        let context = LayoutContext { measure, hyphenator, viewport_width: self.config.viewport_width };
         let mut buffer = vec![0u8; READ_CHUNK_SIZE];
 
         if self.offset == 0 {
@@ -187,7 +213,11 @@ impl ContentParser for PlainTextParser {
             let (encoding, bom_bytes) = detect_encoding(&buffer[..peeked]);
             self.encoding = encoding;
             self.offset = bom_bytes as u64;
+            self.hyphenator = text_hyphenator(&self.config, encoding, &buffer[bom_bytes.min(peeked)..peeked]);
         }
+        // A copy: the context lives while `self` changes.
+        let hyphenator = self.hyphenator;
+        let context = LayoutContext { measure, hyphenator: &hyphenator, viewport_width: self.config.viewport_width };
         if file.seek(SeekFrom::Start(self.offset)).is_err() {
             return false;
         }
@@ -335,5 +365,46 @@ impl ContentParser for PlainTextParser {
         self.offset = self.file_size;
         self.has_more = false;
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::page::BlockStyle;
+
+    fn config(hyphenation: bool, plain_text_hyphenation: bool) -> RenderConfig {
+        RenderConfig {
+            font_id: 0,
+            line_compression: 1.0,
+            indent_level: 0,
+            spacing_level: 1,
+            paragraph_alignment: BlockStyle::Justified,
+            hyphenation,
+            plain_text_hyphenation,
+            show_images: false,
+            viewport_width: 464,
+            viewport_height: 765,
+        }
+    }
+
+    #[test]
+    fn the_language_comes_from_the_decoded_sample() {
+        let on = config(true, true);
+        assert_eq!(text_hyphenator(&on, Encoding::Utf8, "Жили-были дед да баба".as_bytes()).language(), Some("ru"));
+        assert_eq!(text_hyphenator(&on, Encoding::Utf8, b"Once upon a time").language(), Some("en"));
+        // "Жили-были" in Windows-1251 and KOI8-R: not UTF-8, so only decoding reveals the letters.
+        let cp1251 = [0xC6, 0xE8, 0xEB, 0xE8, b'-', 0xE1, 0xFB, 0xEB, 0xE8];
+        assert_eq!(text_hyphenator(&on, Encoding::Windows1251, &cp1251).language(), Some("ru"));
+        let koi8 = [0xF6, 0xC9, 0xCC, 0xC9, b'-', 0xC2, 0xD9, 0xCC, 0xC9];
+        assert_eq!(text_hyphenator(&on, Encoding::Koi8R, &koi8).language(), Some("ru"));
+        assert_eq!(text_hyphenator(&on, Encoding::Utf8, "1234".as_bytes()).language(), None);
+    }
+
+    #[test]
+    fn either_switch_turns_patterns_off() {
+        let text = "Жили-были дед да баба".as_bytes();
+        assert_eq!(text_hyphenator(&config(false, true), Encoding::Utf8, text).language(), None);
+        assert_eq!(text_hyphenator(&config(true, false), Encoding::Utf8, text).language(), None);
     }
 }

@@ -15,6 +15,9 @@ pub struct RenderConfig {
     pub spacing_level: u8,
     pub paragraph_alignment: BlockStyle,
     pub hyphenation: bool,
+    /// Lets text and Markdown files guess their language for hyphenation patterns. The C++
+    /// reference dumps lay these files out without patterns, so page comparisons turn it off.
+    pub plain_text_hyphenation: bool,
     pub show_images: bool,
     pub viewport_width: u16,
     pub viewport_height: u16,
