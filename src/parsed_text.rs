@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 
 use paperust_fonts::Style;
 use paperust_hyphen::Hyphenator;
-use paperust_text::Codepoints;
+use paperust_text::{Codepoints, Scripts};
 
 use crate::measure::TextMeasure;
 use crate::page::{BlockStyle, LineWord, TextLine};
@@ -41,11 +41,19 @@ fn is_attaching_punctuation(word: &[u8]) -> bool {
 /// make it so, which is exact for the advance-sum measure; candidates right of that run cannot
 /// pass `exact`, so skipping them changes nothing. A binary search finds the run's end, so a
 /// word of n candidates costs log n measurements instead of n.
+///
+/// Shaped Arabic and Thai text breaks that assumption (a Lam-Alef pair is narrower than its
+/// Lam), so for a `word` with them every candidate is tried, as C++ does for every word.
 fn rightmost_fit<T>(
+    word: &[u8],
     count: usize,
     bound: impl Fn(usize) -> bool,
     mut exact: impl FnMut(usize) -> Option<T>,
 ) -> Option<T> {
+    let scripts = Scripts::detect(word);
+    if scripts.arabic || scripts.thai {
+        return (0..count).rev().find_map(&mut exact);
+    }
     let (mut low, mut high) = (0, count);
     while low < high {
         let middle = low + (high - low) / 2;
@@ -404,6 +412,7 @@ impl ParsedText {
         };
         let breaks = context.hyphenator.break_offsets(&word, false);
         let fitting = rightmost_fit(
+            &word,
             breaks.len(),
             |i| context.measure.text_width(&word[..breaks[i].byte_offset], style) <= remaining_width,
             |i| {
@@ -543,6 +552,7 @@ impl ParsedText {
                         // The rightmost break whose piece, with its hyphen, fits.
                         let ahead = &breaks[breaks.partition_point(|info| info.byte_offset <= start)..];
                         let best = rightmost_fit(
+                            &word,
                             ahead.len(),
                             |i| fits(&word[start..ahead[i].byte_offset], style),
                             |i| {
@@ -577,6 +587,7 @@ impl ParsedText {
                     };
                     let positions = soft_hyphen_positions(&remaining);
                     let best = rightmost_fit(
+                        &remaining,
                         positions.len(),
                         |i| fits(&strip_soft_hyphens(&remaining[..positions[i]]), style),
                         |i| fits(&prefix_at(positions[i]), style).then_some(positions[i]),
@@ -616,6 +627,18 @@ impl ParsedText {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Shaped widths can shrink as a piece grows: "سلا" is narrower than "سل". The search then
+    /// tries every candidate, as C++ does, instead of stopping where the bound first fails.
+    #[test]
+    fn shaped_words_try_every_break() {
+        // Candidates 1 and 2 fail the bound, 3 passes it again and fits.
+        let bound = |i: usize| i == 0 || i == 3;
+        let exact = |i: usize| (i == 0 || i == 3).then_some(i);
+        assert_eq!(rightmost_fit("سلاسلا".as_bytes(), 4, bound, exact), Some(3));
+        assert_eq!(rightmost_fit("กิกิกิ".as_bytes(), 4, bound, exact), Some(3));
+        assert_eq!(rightmost_fit(b"latin", 4, bound, exact), Some(0));
+    }
 
     /// Every byte is 10 pixels wide; a space is 10 pixels.
     struct FixedMeasure;

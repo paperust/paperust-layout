@@ -31,10 +31,32 @@ pub struct TextLine {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PageElement {
-    Line { line: TextLine, x: i16, y: i16 },
+    Line {
+        line: TextLine,
+        x: i16,
+        y: i16,
+    },
+    /// A picture converted for the panel: the BMP file at `path`, drawn at its own size.
+    Image {
+        path: String,
+        x: i16,
+        y: i16,
+        width: u16,
+        height: u16,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Page {
     pub elements: Vec<PageElement>,
+}
+
+impl Page {
+    /// The text lines of the page with their positions, leaving out pictures.
+    pub fn lines(&self) -> impl Iterator<Item = (&TextLine, i16, i16)> {
+        self.elements.iter().filter_map(|element| match element {
+            PageElement::Line { line, x, y } => Some((line, *x, *y)),
+            PageElement::Image { .. } => None,
+        })
+    }
 }

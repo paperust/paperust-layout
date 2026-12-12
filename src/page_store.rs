@@ -4,9 +4,11 @@
 //! Whether they still match the book and the layout settings is the caller's business.
 //!
 //! File layout: one record per page, appended as the book is paginated. A record is a u32
-//! little-endian payload length and the payload: u16 element count, then for every line i16 x,
-//! i16 y, u8 block style, u32 first and last source index, u16 word count and for every word
-//! u16 x, u8 font style, u16 text length and the text. Record offsets are kept in memory.
+//! little-endian payload length and the payload: u16 element count, then for every element a u8
+//! kind, i16 x and i16 y. A line (kind 0) goes on with u8 block style, u32 first and last source
+//! index, u16 word count and for every word u16 x, u8 font style, u16 text length and the text;
+//! a picture (kind 1) with u16 width, u16 height, u16 path length and the path. Record offsets
+//! are kept in memory.
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -18,6 +20,8 @@ use crate::page::{BlockStyle, LineWord, Page, PageElement, TextLine};
 
 const BLOCK_STYLES: [BlockStyle; 4] = [BlockStyle::Justified, BlockStyle::Left, BlockStyle::Center, BlockStyle::Right];
 const FONT_STYLES: [Style; 4] = [Style::Regular, Style::Bold, Style::Italic, Style::BoldItalic];
+const KIND_LINE: u8 = 0;
+const KIND_IMAGE: u8 = 1;
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -27,7 +31,21 @@ fn encode(page: &Page) -> io::Result<Vec<u8>> {
     let count = |len: usize| u16::try_from(len).map_err(|_| invalid("too many items for a page record"));
     let mut out = Vec::new();
     out.extend(count(page.elements.len())?.to_le_bytes());
-    for PageElement::Line { line, x, y } in &page.elements {
+    for element in &page.elements {
+        let (line, x, y) = match element {
+            PageElement::Line { line, x, y } => (line, x, y),
+            PageElement::Image { path, x, y, width, height } => {
+                out.push(KIND_IMAGE);
+                out.extend(x.to_le_bytes());
+                out.extend(y.to_le_bytes());
+                out.extend(width.to_le_bytes());
+                out.extend(height.to_le_bytes());
+                out.extend(count(path.len())?.to_le_bytes());
+                out.extend(path.as_bytes());
+                continue;
+            }
+        };
+        out.push(KIND_LINE);
         out.extend(x.to_le_bytes());
         out.extend(y.to_le_bytes());
         out.push(BLOCK_STYLES.iter().position(|style| *style == line.style).unwrap_or(0) as u8);
@@ -77,8 +95,22 @@ fn decode(record: &[u8]) -> io::Result<Page> {
     let element_count = reader.u16()?;
     let mut page = Page::default();
     for _ in 0..element_count {
+        let kind = reader.u8()?;
         let x = reader.u16()? as i16;
         let y = reader.u16()? as i16;
+        match kind {
+            KIND_LINE => {}
+            KIND_IMAGE => {
+                let width = reader.u16()?;
+                let height = reader.u16()?;
+                let len = usize::from(reader.u16()?);
+                let path =
+                    String::from_utf8(reader.take(len)?.to_vec()).map_err(|_| invalid("picture path is not UTF-8"))?;
+                page.elements.push(PageElement::Image { path, x, y, width, height });
+                continue;
+            }
+            _ => return Err(invalid("unknown page element")),
+        }
         let style = *BLOCK_STYLES.get(usize::from(reader.u8()?)).ok_or_else(|| invalid("unknown block style"))?;
         let source_first = reader.u32()?;
         let source_last = reader.u32()?;
@@ -200,6 +232,9 @@ mod tests {
         Page {
             elements: vec![
                 PageElement::Line { line, x: 0, y: seed as i16 },
+                PageElement::Image {
+                    path: format!("/книга/images/{seed}.bmp"), x: 7, y: -1, width: 300, height: 20
+                },
                 PageElement::Line { line: last, x: -3, y: 700 },
             ],
         }
@@ -259,7 +294,10 @@ mod tests {
     fn damaged_records_are_reported() {
         assert!(decode(&[1, 0, 0]).is_err());
         let mut record = encode(&page(1)).unwrap();
-        record[6] = 9; // block style
+        record[7] = 9; // block style
+        assert!(decode(&record).is_err());
+        let mut record = encode(&page(1)).unwrap();
+        record[2] = 5; // element kind
         assert!(decode(&record).is_err());
         let record = encode(&page(1)).unwrap();
         assert!(decode(&record[..record.len() - 1]).is_err());

@@ -16,10 +16,11 @@ pub trait TextMeasure {
 /// How [`FontMeasure`] turns glyphs into a width.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WidthMode {
-    /// Width of the bounding box of the drawn glyphs, as the firmware's renderer measures.
+    /// As the firmware's renderer measures: the bounding box of the drawn glyphs, or the sum of
+    /// the advances of shaped Arabic and Thai text.
     BoundingBox,
-    /// Sum of the glyph advances, as the `reader-test` tool of the C++ project measures. The
-    /// reference page dumps in `testdata/golden/pages` were produced this way.
+    /// Sum of the glyph advances, unshaped, as the `reader-test` tool of the C++ project
+    /// measures. The reference page dumps in `testdata/golden/pages` were produced this way.
     AdvanceSum,
 }
 
@@ -40,7 +41,7 @@ impl TextMeasure for FontMeasure<'_> {
     fn text_width(&self, text: &[u8], style: Style) -> i32 {
         let font = self.family.font(style);
         match self.mode {
-            WidthMode::BoundingBox => font.text_width(text),
+            WidthMode::BoundingBox => font.render_width(text),
             WidthMode::AdvanceSum => Codepoints::new(text)
                 .filter_map(|cp| font.glyph(cp).or_else(|| font.glyph(u32::from(b'?'))))
                 .map(|glyph| i32::from(glyph.advance_x))
@@ -54,5 +55,29 @@ impl TextMeasure for FontMeasure<'_> {
 
     fn line_height(&self) -> i32 {
         i32::from(self.family.regular.advance_y())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use paperust_fonts::builtin;
+
+    use super::*;
+
+    /// The layout measures Arabic and Thai words shaped, as the renderer draws them; the
+    /// `reader-test` measure does not shape.
+    #[test]
+    fn measures_shaped_words_as_the_renderer() {
+        let family = &builtin::families().iter().find(|(id, _)| *id == builtin::READER_SMALL).unwrap().1;
+        let firmware = FontMeasure::new(family, WidthMode::BoundingBox);
+        let tool = FontMeasure::new(family, WidthMode::AdvanceSum);
+        let font = family.font(Style::Regular);
+        let advance = |cp: u32| i32::from(font.glyph(cp).unwrap().advance_x);
+        // Lam + Alef is one ligature glyph.
+        assert_eq!(firmware.text_width("لا".as_bytes(), Style::Regular), advance(0xFEFB));
+        assert_eq!(tool.text_width("لا".as_bytes(), Style::Regular), advance(0x0644) + advance(0x0627));
+        // A Thai mark takes no advance.
+        assert_eq!(firmware.text_width("กี่".as_bytes(), Style::Regular), advance(0x0E01));
+        assert_eq!(firmware.text_width(b"word", Style::Regular), font.text_width(b"word"));
     }
 }

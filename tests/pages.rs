@@ -8,9 +8,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use paperust_fonts::{FontFamily, Style, builtin};
-use paperust_layout::{
-    BlockStyle, ContentParser, FontMeasure, Page, PageElement, PlainTextParser, RenderConfig, WidthMode,
-};
+use paperust_layout::{BlockStyle, ContentParser, FontMeasure, Page, PlainTextParser, RenderConfig, WidthMode};
 use paperust_text::Codepoints;
 
 fn testdata(path: &str) -> PathBuf {
@@ -43,7 +41,7 @@ fn dump(pages: &[Page], family: &FontFamily) -> String {
     let mut out = String::new();
     for (index, page) in pages.iter().enumerate() {
         writeln!(out, "    --- Page {index} ---").unwrap();
-        for PageElement::Line { line, .. } in &page.elements {
+        for (line, ..) in page.lines() {
             for word in &line.words {
                 for cp in Codepoints::new(&word.text) {
                     let shown = if family.glyph(cp, Style::Regular).is_some() { char::from_u32(cp) } else { None };
