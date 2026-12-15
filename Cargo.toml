@@ -1,9 +1,13 @@
 [package]
 name = "paperust-layout"
-description = "Text layout: line breaking, hyphenation, justification and pagination"
+description = "Text layout for an e-reader: line breaking, hyphenation, justification and pagination"
+keywords = ["layout", "typesetting", "pagination", "e-reader"]
+categories = ["text-processing"]
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
 rust-version.workspace = true
 
 [dependencies]

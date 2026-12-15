@@ -142,16 +142,16 @@ mod tests {
 
     #[test]
     fn tells_cyrillic_encodings_apart() {
-        // "Привет, мир" in both encodings.
-        let cp1251 = b"\xCF\xF0\xE8\xE2\xE5\xF2, \xEC\xE8\xF0";
-        let koi8 = b"\xF0\xD2\xC9\xD7\xC5\xD4, \xCD\xC9\xD2";
+        // "Лорем, ипсум" in both encodings.
+        let cp1251 = b"\xCB\xEE\xF0\xE5\xEC, \xE8\xEF\xF1\xF3\xEC";
+        let koi8 = b"\xEC\xCF\xD2\xC5\xCD, \xC9\xD0\xD3\xD5\xCD";
         assert_eq!(detect_encoding(cp1251).0, Encoding::Windows1251);
         assert_eq!(detect_encoding(koi8).0, Encoding::Koi8R);
         let decode = |bytes: &[u8], encoding: Encoding| -> String {
             bytes.iter().map(|byte| encoding.decode_high(*byte).unwrap_or(char::from(*byte))).collect()
         };
-        assert_eq!(decode(cp1251, Encoding::Windows1251), "Привет, мир");
-        assert_eq!(decode(koi8, Encoding::Koi8R), "Привет, мир");
+        assert_eq!(decode(cp1251, Encoding::Windows1251), "Лорем, ипсум");
+        assert_eq!(decode(koi8, Encoding::Koi8R), "Лорем, ипсум");
     }
 
     #[test]

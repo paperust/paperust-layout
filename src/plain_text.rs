@@ -391,19 +391,22 @@ mod tests {
     #[test]
     fn the_language_comes_from_the_decoded_sample() {
         let on = config(true, true);
-        assert_eq!(text_hyphenator(&on, Encoding::Utf8, "Жили-были дед да баба".as_bytes()).language(), Some("ru"));
-        assert_eq!(text_hyphenator(&on, Encoding::Utf8, b"Once upon a time").language(), Some("en"));
-        // "Жили-были" in Windows-1251 and KOI8-R: not UTF-8, so only decoding reveals the letters.
-        let cp1251 = [0xC6, 0xE8, 0xEB, 0xE8, b'-', 0xE1, 0xFB, 0xEB, 0xE8];
+        assert_eq!(
+            text_hyphenator(&on, Encoding::Utf8, "Лорем-ипсум долор сит амет".as_bytes()).language(),
+            Some("ru")
+        );
+        assert_eq!(text_hyphenator(&on, Encoding::Utf8, b"Lorem ipsum dolor").language(), Some("en"));
+        // "Лорем-ипсум" in Windows-1251 and KOI8-R: not UTF-8, so only decoding reveals the letters.
+        let cp1251 = [0xCB, 0xEE, 0xF0, 0xE5, 0xEC, b'-', 0xE8, 0xEF, 0xF1, 0xF3, 0xEC];
         assert_eq!(text_hyphenator(&on, Encoding::Windows1251, &cp1251).language(), Some("ru"));
-        let koi8 = [0xF6, 0xC9, 0xCC, 0xC9, b'-', 0xC2, 0xD9, 0xCC, 0xC9];
+        let koi8 = [0xEC, 0xCF, 0xD2, 0xC5, 0xCD, b'-', 0xC9, 0xD0, 0xD3, 0xD5, 0xCD];
         assert_eq!(text_hyphenator(&on, Encoding::Koi8R, &koi8).language(), Some("ru"));
         assert_eq!(text_hyphenator(&on, Encoding::Utf8, "1234".as_bytes()).language(), None);
     }
 
     #[test]
     fn either_switch_turns_patterns_off() {
-        let text = "Жили-были дед да баба".as_bytes();
+        let text = "Лорем-ипсум долор сит амет".as_bytes();
         assert_eq!(text_hyphenator(&config(false, true), Encoding::Utf8, text).language(), None);
         assert_eq!(text_hyphenator(&config(true, false), Encoding::Utf8, text).language(), None);
     }

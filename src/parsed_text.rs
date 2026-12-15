@@ -768,8 +768,8 @@ mod tests {
         let measure = CountingMeasure(std::cell::Cell::new(0));
         let words: [&[u8]; 4] = [
             &[b'a'; 200],
-            "противогосударственный-антиконституционный-сверхъестественный".as_bytes(),
-            b"internationalization-counterrevolutionary-incomprehensibilities",
+            "экзерцитатионем-нецесситатибусъ-репрехендеритвольуптатибус".as_bytes(),
+            b"exercitationem-necessitatibusque-reprehenderitvoluptatibus",
             "ааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа".as_bytes(),
         ];
         for language in ["en", "ru"] {
