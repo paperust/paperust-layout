@@ -1,8 +1,8 @@
 //! Compares pagination with the C++ firmware.
 //!
-//! `testdata/golden/pages/*.txt` are dumps of the `reader-test` tool of the C++ project for the
-//! books in `testdata/books` (`just oracle golden`). The tool measures words by glyph advances,
-//! so the test uses the same width mode.
+//! `testdata/golden/pages/*.txt` of paperust-formats are dumps of the `reader-test` tool of the
+//! C++ project for the books in `testdata/books`, frozen as snapshots. The tool measured words by
+//! glyph advances, so the test uses the same width mode.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;

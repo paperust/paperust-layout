@@ -102,8 +102,7 @@ true. The pages do not depend on the batch size.
 
 ## Building and testing
 
-All tools come from the Nix dev shell (`flake.nix`). This repository has no C++ oracle; the one
-that makes its goldens is in paperust-formats.
+All tools come from the Nix dev shell (`flake.nix`).
 
 ```sh
 nix develop -c just check   # cargo fmt --check, clippy -D warnings, tests
@@ -125,9 +124,9 @@ CI (`.github/workflows/check.yaml`) checks out every library repository and the 
 folder of the firmware repository next to this one, with `SIBLINGS_TOKEN`, installs the shared
 configuration and runs `nix develop -c just check`.
 
-## Test data and oracles
+## Test data
 
-This repository has no goldens or oracle of its own. Its only test data is `testdata/fonts`:
+This repository has no goldens of its own. Its only test data is `testdata/fonts`:
 the small reader face of the Paperust firmware (Roboto, 2 bits per pixel) in regular, bold and
 italic, copied from
 [paperust-builtin-fonts](https://github.com/paperust/paperust/tree/main/crates/paperust-builtin-fonts),
@@ -138,9 +137,7 @@ tool measured in `WidthMode::AdvanceSum`. It also checks that batches of 1, 5 an
 give the same pages, and that hyphenation patterns chosen from the text change line breaks
 without adding pages.
 
-The goldens are regenerated in paperust-formats with `just oracle`, which builds `reader-test`
-from a `papyrix-reader` checkout next to the repositories (or `PAPYRIX_CPP`) in Docker. The unit
-tests in `src/` cover encoding detection, the shaped measure and line breaking.
+The page goldens are frozen snapshots of paperust-formats. The unit tests in `src/` cover encoding detection, the shaped measure and line breaking.
 
 ## Paperust dependencies
 
@@ -158,7 +155,7 @@ Used by [paperust-formats](https://github.com/paperust/paperust-formats) and
 - [Architecture: the reading pipeline](https://paperust-site.paperust.workers.dev/developers/architecture/#the-reading-pipeline)
 - [Features: reading](https://paperust-site.paperust.workers.dev/features/#reading)
 - [Compared with other firmwares: book formats and layout](https://paperust-site.paperust.workers.dev/differences/#book-formats-and-layout)
-- [Verification: oracles](https://paperust-site.paperust.workers.dev/developers/verification/#oracles)
+- [Verification: snapshots](https://paperust-site.paperust.workers.dev/developers/verification/#snapshots)
 - [Building: library repositories](https://paperust-site.paperust.workers.dev/developers/building/#library-repositories)
 
 ## License
