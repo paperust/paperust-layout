@@ -3,17 +3,38 @@ name = "paperust-layout"
 description = "Text layout for an e-reader: line breaking, hyphenation, justification and pagination"
 keywords = ["layout", "typesetting", "pagination", "e-reader"]
 categories = ["text-processing"]
+readme = "README.md"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-readme.workspace = true
 rust-version.workspace = true
+# The test data, the goldens, the C++ oracles and the build tooling stay in the repository.
+include = ["/src", "/Cargo.toml", "/README.md", "/LICENSE-*", "/NOTICE"]
 
+# The libraries of the other Paperust repositories. A tag or rev is pinned when they are
+# published; until then `[patch]` in the shared `../.cargo/config.toml` builds the sibling
+# checkouts (paperust/tools/siblings/config.toml, see README.md).
 [dependencies]
-paperust-fonts.workspace = true
-paperust-hyphen.workspace = true
-paperust-text.workspace = true
+paperust-fonts = { git = "https://github.com/paperust/paperust-fonts" }
+paperust-hyphen = { git = "https://github.com/paperust/paperust-hyphen" }
+paperust-text = { git = "https://github.com/paperust/paperust-text" }
 
 [lints]
 workspace = true
+
+[workspace]
+resolver = "3"
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/paperust/paperust-layout"
+rust-version = "1.90"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
