@@ -1,7 +1,7 @@
 //! Compares the pagination of plain text with its snapshot.
 //!
 //! The snapshot is `testdata/golden/pages/reference.txt.txt` of paperust-formats, the pages of
-//! `testdata/books/reference.txt` there. With `PAPERUST_BLESS` set (`just bless`) the test writes
+//! `testdata/books/reference.txt` there. With `PAPERUST_BLESS=1` (`just bless`) the test writes
 //! the pages over the snapshot instead.
 
 use std::fmt::Write as _;
@@ -76,11 +76,11 @@ fn dump(pages: &[Page], family: &FontFamily) -> String {
 }
 
 /// Compares a page dump with its snapshot `testdata/golden/pages/<name>` of paperust-formats.
-/// With the environment variable `PAPERUST_BLESS` set to anything but an empty string, writes the
-/// dump over the snapshot instead.
+/// With the environment variable `PAPERUST_BLESS` set to `1`, writes the dump over the snapshot
+/// instead.
 fn assert_snapshot(name: &str, actual: &str) {
     let path = testdata("golden/pages").join(name);
-    if std::env::var_os("PAPERUST_BLESS").is_some_and(|bless| !bless.is_empty()) {
+    if std::env::var_os("PAPERUST_BLESS").is_some_and(|bless| bless == "1") {
         std::fs::write(&path, actual).unwrap_or_else(|error| panic!("cannot write {}: {error}", path.display()));
         return;
     }
@@ -94,6 +94,7 @@ fn assert_snapshot(name: &str, actual: &str) {
         );
     }
     assert_eq!(actual.lines().count(), expected.lines().count(), "{name}: number of lines");
+    assert!(actual == expected, "{name}: line endings differ (`just bless` rewrites the snapshot)");
 }
 
 /// Parses a text file in batches as the page cache does: five pages at a time, fifty once the

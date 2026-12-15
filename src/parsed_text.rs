@@ -38,8 +38,8 @@ fn is_attaching_punctuation(word: &[u8]) -> bool {
 ///
 /// `bound(i)` is a cheap necessary condition for candidate `i` that holds for a leading run of
 /// candidates: "the piece fits even without its hyphen". Widths that only grow with the piece
-/// make it so, which is exact for the advance-sum measure; candidates right of that run cannot
-/// pass `exact`, so skipping them changes nothing. A binary search finds the run's end, so a
+/// make it so, and the glyph-box width of unshaped text does: each further glyph can only widen
+/// the box. Candidates right of that run cannot pass `exact`, so skipping them changes nothing. A binary search finds the run's end, so a
 /// word of n candidates costs log n measurements instead of n.
 ///
 /// Shaped Arabic and Thai text breaks that assumption (a Lam-Alef pair is narrower than its
