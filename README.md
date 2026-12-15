@@ -35,10 +35,14 @@ keep the pages of a book on the SD card.
   KOI8-R and Windows-1252 told apart by byte statistics; ISO-8859-1 by label only
   (`Encoding::from_label`, for XML declarations and `charset`).
 - `PageStore`: an append-only file of page records with random access by page number, so only
-  the page on screen is in memory. `open` finds the pages written before and drops a record cut
-  short by a power loss; `sync` makes appended pages durable on FAT.
+  the page on screen is in memory. The file starts with a header (magic, format version and the
+  caller's layout key); `open` refuses a file of another format or key, finds the pages written
+  before and drops a record cut short by a power loss; `sync` makes appended pages durable on
+  FAT.
 - `RenderConfig`: everything that determines pagination (font, line compression, indent,
-  paragraph spacing, alignment, hyphenation, images, viewport).
+  paragraph spacing, alignment, hyphenation, images, viewport). `cache_key` hashes every field
+  and `LAYOUT_VERSION` in a fixed order; `LAYOUT_VERSION` changes whenever the crate lays the
+  same words out differently, so caches of an older layout are not reused.
 
 ## Limits and security
 
