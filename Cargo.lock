@@ -30,11 +30,15 @@ name = "paperust-text"
 version = "0.0.0"
 
 [[patch.unused]]
-name = "paperust-image"
+name = "paperust-app"
 version = "0.0.0"
 
 [[patch.unused]]
-name = "paperust-net"
+name = "paperust-ui"
+version = "0.0.0"
+
+[[patch.unused]]
+name = "paperust-image"
 version = "0.0.0"
 
 [[patch.unused]]
@@ -42,11 +46,11 @@ name = "paperust-formats"
 version = "0.0.0"
 
 [[patch.unused]]
-name = "paperust-app"
+name = "paperust-gfx"
 version = "0.0.0"
 
 [[patch.unused]]
-name = "paperust-epd"
+name = "paperust-net"
 version = "0.0.0"
 
 [[patch.unused]]
@@ -54,9 +58,5 @@ name = "paperust-platform"
 version = "0.0.0"
 
 [[patch.unused]]
-name = "paperust-gfx"
-version = "0.0.0"
-
-[[patch.unused]]
-name = "paperust-ui"
+name = "paperust-epd"
 version = "0.0.0"

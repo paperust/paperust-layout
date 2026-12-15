@@ -3,7 +3,11 @@
 //! The file survives between sessions: [`PageStore::open`] finds the pages laid out before.
 //! Whether they still match the book and the layout settings is the caller's business.
 //!
-//! File layout: one record per page, appended as the book is paginated. A record is a u32
+//! File layout: a 16-byte header, then one record per page, appended as the book is paginated.
+//! The header is the magic `PRPG`, the u16 little-endian format version, two zero bytes and the
+//! u64 little-endian key of the layout the pages belong to (the caller's, for example from
+//! [`crate::RenderConfig::cache_key`] and the book's identity): a file of another format or
+//! another layout does not open. A record is a u32
 //! little-endian payload length and the payload: u16 element count, then for every element a u8
 //! kind, i16 x and i16 y. A line (kind 0) goes on with u8 block style, u32 first and last source
 //! index, u16 word count and for every word u16 x, u8 font style, u16 text length and the text;
@@ -20,6 +24,10 @@ use crate::page::{BlockStyle, LineWord, Page, PageElement, TextLine};
 
 const BLOCK_STYLES: [BlockStyle; 4] = [BlockStyle::Justified, BlockStyle::Left, BlockStyle::Center, BlockStyle::Right];
 const FONT_STYLES: [Style; 4] = [Style::Regular, Style::Bold, Style::Italic, Style::BoldItalic];
+const MAGIC: &[u8; 4] = b"PRPG";
+/// Changes with the header or the record encoding.
+const FORMAT_VERSION: u16 = 1;
+const HEADER_LEN: u64 = 16;
 const KIND_LINE: u8 = 0;
 const KIND_IMAGE: u8 = 1;
 
@@ -136,22 +144,39 @@ pub struct PageStore {
 }
 
 impl PageStore {
-    /// Creates an empty store, replacing a previous file.
-    pub fn create(path: &Path) -> io::Result<Self> {
+    /// Creates an empty store for the layout `key`, replacing a previous file.
+    pub fn create(path: &Path, key: u64) -> io::Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let file = File::options().read(true).write(true).create(true).truncate(true).open(path)?;
-        Ok(Self { file, offsets: vec![0] })
+        let mut file = File::options().read(true).write(true).create(true).truncate(true).open(path)?;
+        let mut header = [0; HEADER_LEN as usize];
+        header[..4].copy_from_slice(MAGIC);
+        header[4..6].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+        header[8..].copy_from_slice(&key.to_le_bytes());
+        file.write_all(&header)?;
+        Ok(Self { file, offsets: vec![HEADER_LEN] })
     }
 
-    /// Opens an existing store. Records are found by walking the file; a record cut short by a
+    /// Opens an existing store of the layout `key`; a file of another format or another key is
+    /// refused as invalid data. Records are found by walking the file; a record cut short by a
     /// power loss during an append is dropped.
-    pub fn open(path: &Path) -> io::Result<Self> {
+    pub fn open(path: &Path, key: u64) -> io::Result<Self> {
         let mut file = File::options().read(true).write(true).open(path)?;
         let size = file.metadata()?.len();
-        let mut offsets = vec![0];
-        let mut position = 0u64;
+        let mut header = [0; HEADER_LEN as usize];
+        if size < HEADER_LEN {
+            return Err(invalid("page store without a header"));
+        }
+        file.read_exact(&mut header)?;
+        if &header[..4] != MAGIC || header[4..6] != FORMAT_VERSION.to_le_bytes() {
+            return Err(invalid("not a page store of this format"));
+        }
+        if header[8..] != key.to_le_bytes() {
+            return Err(invalid("pages of another layout"));
+        }
+        let mut offsets = vec![HEADER_LEN];
+        let mut position = HEADER_LEN;
         while position + 4 <= size {
             let mut length = [0; 4];
             file.seek(SeekFrom::Start(position))?;
@@ -240,6 +265,8 @@ mod tests {
         }
     }
 
+    const KEY: u64 = 0x0123_4567_89ab_cdef;
+
     fn temp_path(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("paperust-store-{}-{name}", std::process::id())).join("pages.bin")
     }
@@ -247,7 +274,7 @@ mod tests {
     #[test]
     fn pages_round_trip_in_any_order() {
         let path = temp_path("roundtrip");
-        let mut store = PageStore::create(&path).unwrap();
+        let mut store = PageStore::create(&path, KEY).unwrap();
         assert!(store.is_empty());
         for seed in 0..5 {
             store.append(&page(seed)).unwrap();
@@ -267,13 +294,13 @@ mod tests {
     #[test]
     fn reopening_finds_the_pages_and_drops_a_torn_record() {
         let path = temp_path("reopen");
-        let mut store = PageStore::create(&path).unwrap();
+        let mut store = PageStore::create(&path, KEY).unwrap();
         for seed in 0..4 {
             store.append(&page(seed)).unwrap();
         }
         drop(store);
 
-        let mut store = PageStore::open(&path).unwrap();
+        let mut store = PageStore::open(&path, KEY).unwrap();
         assert_eq!(store.len(), 4);
         assert_eq!(store.load(3).unwrap(), page(3));
 
@@ -282,11 +309,32 @@ mod tests {
         drop(store);
         let size = std::fs::metadata(&path).unwrap().len();
         File::options().write(true).open(&path).unwrap().set_len(size - 3).unwrap();
-        let mut store = PageStore::open(&path).unwrap();
+        let mut store = PageStore::open(&path, KEY).unwrap();
         assert_eq!(store.len(), 4, "the torn record is dropped");
         store.append(&page(7)).unwrap();
         assert_eq!(store.load(4).unwrap(), page(7));
-        assert!(PageStore::open(&temp_path("missing")).is_err());
+        assert!(PageStore::open(&temp_path("missing"), KEY).is_err());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn another_key_format_or_a_torn_header_does_not_open() {
+        let path = temp_path("header");
+        let mut store = PageStore::create(&path, KEY).unwrap();
+        store.append(&page(1)).unwrap();
+        drop(store);
+        let refused = |path: &Path, key| PageStore::open(path, key).err().map(|error| error.kind());
+        assert_eq!(refused(&path, KEY + 1), Some(io::ErrorKind::InvalidData));
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[4] = 9; // format version
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(refused(&path, KEY), Some(io::ErrorKind::InvalidData));
+        // A file of the old format, records from the first byte.
+        std::fs::write(&path, &bytes[16..]).unwrap();
+        assert_eq!(refused(&path, KEY), Some(io::ErrorKind::InvalidData));
+        // A power loss while the header was written.
+        std::fs::write(&path, &bytes[..9]).unwrap();
+        assert_eq!(refused(&path, KEY), Some(io::ErrorKind::InvalidData));
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

@@ -15,7 +15,7 @@ mod page_store;
 mod parsed_text;
 mod plain_text;
 
-pub use config::RenderConfig;
+pub use config::{LAYOUT_VERSION, RenderConfig};
 pub use content::{ContentParser, MAX_SECTION_TITLE_BYTES, MAX_SECTIONS, Section};
 pub use encoding::{Encoding, detect_encoding};
 pub use measure::{FontMeasure, TextMeasure, WidthMode};
