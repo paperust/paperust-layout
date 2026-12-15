@@ -20,9 +20,8 @@ keep the pages of a book on the SD card (its own page cache).
 - `LayoutContext` brings the measure, the `Hyphenator` of
   [paperust-hyphen](https://github.com/paperust/paperust-hyphen) and the viewport width.
 - `TextMeasure` is the font metrics trait; `FontMeasure` implements it over a `FontFamily` of
-  [paperust-fonts](https://github.com/paperust/paperust-fonts) in two `WidthMode`s:
-  `BoundingBox` (the drawn glyph box, with Arabic and Thai shaped, as the renderer draws) and
-  `AdvanceSum` (the sum of unshaped glyph advances, as the C++ `reader-test` tool measures).
+  [paperust-fonts](https://github.com/paperust/paperust-fonts) as the renderer draws: the box of
+  the drawn glyphs, with Arabic and Thai shaped.
 - `Page`, `PageElement` (a `Line` of `LineWord`s, or an `Image` with the path of a converted
   BMP), `TextLine` with the range of source words it holds.
 - `ContentParser`: the trait of a book parser, resumable in batches: `parse_pages` with a page
@@ -30,7 +29,7 @@ keep the pages of a book on the SD card (its own page cache).
   (`Section`: the first page and title of a chapter).
 - `PlainTextParser`: plain text files read in 4 KiB chunks; a blank line ends a paragraph, the
   first Arabic word switches the file to right-to-left. `text_hyphenator` picks the hyphenation
-  language from the start of a file when `RenderConfig::plain_text_hyphenation` is on.
+  language from the start of a file when `RenderConfig::hyphenation` is on.
 - `detect_encoding` and `Encoding`: UTF-8 (with or without a byte order mark), Windows-1251,
   KOI8-R and Windows-1252 told apart by byte statistics; ISO-8859-1 by label only
   (`Encoding::from_label`, for XML declarations and `charset`).
@@ -107,6 +106,7 @@ All tools come from the Nix dev shell (`flake.nix`).
 ```sh
 nix develop -c just check   # cargo fmt --check, clippy -D warnings, tests
 nix develop -c just test    # tests only
+nix develop -c just bless   # rewrite the page snapshot in the paperust-formats checkout
 ```
 
 The other Paperust libraries are git dependencies on `github.com/paperust/*`. To build this
@@ -118,7 +118,9 @@ dependencies to the sibling checkouts and sets the test-data directories that te
 other repositories. See [Development setup](https://github.com/paperust/paperust#development-setup)
 and [Library repositories](https://paperust-site.paperust.workers.dev/developers/building/#library-repositories).
 
-`tests/pages.rs` reads `PAPERUST_FORMATS_DIR`, the paperust-formats checkout.
+`tests/pages.rs` reads `PAPERUST_FORMATS_DIR`, the paperust-formats checkout. `just bless`
+(`PAPERUST_BLESS=1 cargo test`) writes its pages over `testdata/golden/pages/reference.txt.txt`
+there instead of comparing; commit that change in paperust-formats.
 
 CI (`.github/workflows/check.yaml`) checks out every library repository and the `tools/siblings`
 folder of the firmware repository next to this one, with `SIBLINGS_TOKEN`, installs the shared
@@ -126,18 +128,18 @@ configuration and runs `nix develop -c just check`.
 
 ## Test data
 
-This repository has no goldens of its own. Its only test data is `testdata/fonts`:
+This repository has no snapshots of its own. Its only test data is `testdata/fonts`:
 the small reader face of the Paperust firmware (Roboto, 2 bits per pixel) in regular, bold and
 italic, copied from
 [paperust-builtin-fonts](https://github.com/paperust/paperust/tree/main/crates/paperust-builtin-fonts),
 which the tests measure with. `tests/pages.rs` paginates
 `testdata/books/reference.txt` of paperust-formats with `PlainTextParser` and compares the pages
-line by line with `testdata/golden/pages/reference.txt.txt` there, a dump of the C++ `reader-test`
-tool measured in `WidthMode::AdvanceSum`. It also checks that batches of 1, 5 and unlimited pages
-give the same pages, and that hyphenation patterns chosen from the text change line breaks
-without adding pages.
+line by line with the snapshot `testdata/golden/pages/reference.txt.txt` there, laid out with
+hyphenation on. It also checks that batches of 1, 5 and unlimited pages give the same pages, and
+that hyphenation patterns chosen from the text change line breaks without adding pages.
 
-The page goldens are frozen snapshots of paperust-formats. The unit tests in `src/` cover encoding detection, the shaped measure and line breaking.
+The page snapshots are the project's own (architecture review, D2: no parity with PapyriX) and
+live in paperust-formats. The unit tests in `src/` cover encoding detection, the shaped measure and line breaking.
 
 ## Paperust dependencies
 

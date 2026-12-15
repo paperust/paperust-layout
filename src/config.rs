@@ -14,10 +14,9 @@ pub struct RenderConfig {
     /// Space between paragraphs: 1 a quarter line, 3 a full line, other values none.
     pub spacing_level: u8,
     pub paragraph_alignment: BlockStyle,
+    /// Hyphenation by patterns. Text and Markdown files guess their language for the patterns
+    /// from the letters at their start.
     pub hyphenation: bool,
-    /// Lets text and Markdown files guess their language for hyphenation patterns. The C++
-    /// reference dumps lay these files out without patterns, so page comparisons turn it off.
-    pub plain_text_hyphenation: bool,
     pub show_images: bool,
     pub viewport_width: u16,
     pub viewport_height: u16,
@@ -26,7 +25,7 @@ pub struct RenderConfig {
 /// Changes whenever this crate lays the same words out differently (other line breaks,
 /// positions or pages) or stores pages differently. It is part of [`RenderConfig::cache_key`], so
 /// that pages laid out by an older version are not taken for current ones.
-pub const LAYOUT_VERSION: u32 = 1;
+pub const LAYOUT_VERSION: u32 = 2;
 
 impl RenderConfig {
     /// A stable key of the settings and [`LAYOUT_VERSION`]: equal keys give equal pages for the
@@ -41,7 +40,6 @@ impl RenderConfig {
             spacing_level,
             paragraph_alignment,
             hyphenation,
-            plain_text_hyphenation,
             show_images,
             viewport_width,
             viewport_height,
@@ -57,7 +55,7 @@ impl RenderConfig {
         hash.write(&font_id.to_le_bytes());
         hash.write(&line_compression.to_bits().to_le_bytes());
         hash.write(&[*indent_level, *spacing_level, alignment]);
-        hash.write(&[u8::from(*hyphenation), u8::from(*plain_text_hyphenation), u8::from(*show_images)]);
+        hash.write(&[u8::from(*hyphenation), u8::from(*show_images)]);
         hash.write(&viewport_width.to_le_bytes());
         hash.write(&viewport_height.to_le_bytes());
         hash.0
@@ -107,7 +105,6 @@ mod tests {
             spacing_level: 1,
             paragraph_alignment: BlockStyle::Justified,
             hyphenation: true,
-            plain_text_hyphenation: true,
             show_images: true,
             viewport_width: 464,
             viewport_height: 760,
@@ -118,14 +115,13 @@ mod tests {
     fn every_setting_changes_the_cache_key() {
         let base = config().cache_key();
         assert_eq!(config().cache_key(), base, "the key is deterministic");
-        let changes: [fn(&mut RenderConfig); 10] = [
+        let changes: [fn(&mut RenderConfig); 9] = [
             |c| c.font_id = 7,
             |c| c.line_compression = 1.1,
             |c| c.indent_level = 3,
             |c| c.spacing_level = 3,
             |c| c.paragraph_alignment = BlockStyle::Left,
             |c| c.hyphenation = false,
-            |c| c.plain_text_hyphenation = false,
             |c| c.show_images = false,
             |c| c.viewport_width = 465,
             |c| c.viewport_height = 761,
@@ -138,7 +134,7 @@ mod tests {
         }
         keys.sort_unstable();
         keys.dedup();
-        assert_eq!(keys.len(), 11, "every change gives a key of its own");
+        assert_eq!(keys.len(), 10, "every change gives a key of its own");
     }
 
     /// The key is part of files on the card: it must not change between builds or platforms
@@ -148,5 +144,5 @@ mod tests {
         assert_eq!(config().cache_key(), STABLE_KEY);
     }
 
-    const STABLE_KEY: u64 = 0x5ca8_42c9_caf2_a660;
+    const STABLE_KEY: u64 = 0xcc24_6e61_3e8b_a0c6;
 }

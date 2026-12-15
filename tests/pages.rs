@@ -1,15 +1,15 @@
-//! Compares pagination with the C++ firmware.
+//! Compares the pagination of plain text with its snapshot.
 //!
-//! `testdata/golden/pages/*.txt` of paperust-formats are dumps of the `reader-test` tool of the
-//! C++ project for the books in `testdata/books`, frozen as snapshots. The tool measured words by
-//! glyph advances, so the test uses the same width mode.
+//! The snapshot is `testdata/golden/pages/reference.txt.txt` of paperust-formats, the pages of
+//! `testdata/books/reference.txt` there. With `PAPERUST_BLESS` set (`just bless`) the test writes
+//! the pages over the snapshot instead.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use paperust_fonts::{EpdFont, FontFamily, Style};
-use paperust_layout::{BlockStyle, ContentParser, FontMeasure, Page, PlainTextParser, RenderConfig, WidthMode};
+use paperust_layout::{BlockStyle, ContentParser, FontMeasure, Page, PlainTextParser, RenderConfig};
 use paperust_text::Codepoints;
 
 fn testdata(path: &str) -> PathBuf {
@@ -40,7 +40,7 @@ fn reader_family() -> &'static FontFamily<'static> {
 /// The identifier of that font in the firmware; the layout records it in the cache key only.
 const READER_SMALL: i32 = -1_039_698_260;
 
-/// The configuration `reader-test` uses: the X4 portrait viewport with a status bar.
+/// The configuration of the snapshot: the X4 portrait viewport with a status bar.
 fn config() -> RenderConfig {
     RenderConfig {
         font_id: READER_SMALL,
@@ -49,15 +49,14 @@ fn config() -> RenderConfig {
         spacing_level: 1,
         paragraph_alignment: BlockStyle::Justified,
         hyphenation: true,
-        plain_text_hyphenation: false,
         show_images: false,
         viewport_width: 464,
         viewport_height: 765,
     }
 }
 
-/// Formats pages like `dumpPages` of `reader-test`: every word followed by a space, characters
-/// without a glyph as `?`.
+/// One line per text line, every word followed by a space, characters without a glyph as `?`,
+/// pages separated by a numbered marker.
 fn dump(pages: &[Page], family: &FontFamily) -> String {
     let mut out = String::new();
     for (index, page) in pages.iter().enumerate() {
@@ -76,15 +75,25 @@ fn dump(pages: &[Page], family: &FontFamily) -> String {
     out
 }
 
-/// The page lines of a golden dump, without the header and summary lines of the tool.
-fn golden_pages(name: &str, prefix: &str) -> String {
+/// Compares a page dump with its snapshot `testdata/golden/pages/<name>` of paperust-formats.
+/// With the environment variable `PAPERUST_BLESS` set to anything but an empty string, writes the
+/// dump over the snapshot instead.
+fn assert_snapshot(name: &str, actual: &str) {
     let path = testdata("golden/pages").join(name);
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
-    text.lines().filter(|line| !line.starts_with(prefix)).fold(String::new(), |mut out, line| {
-        out.push_str(line);
-        out.push('\n');
-        out
-    })
+    if std::env::var_os("PAPERUST_BLESS").is_some_and(|bless| !bless.is_empty()) {
+        std::fs::write(&path, actual).unwrap_or_else(|error| panic!("cannot write {}: {error}", path.display()));
+        return;
+    }
+    let expected =
+        std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+    let mismatch = actual.lines().zip(expected.lines()).enumerate().find(|(_, (a, e))| a != e);
+    if let Some((line, (ours, snapshot))) = mismatch {
+        panic!(
+            "{name}: line {} differs (`just bless` rewrites the snapshot)\n  actual:   {ours:?}\n  snapshot: {snapshot:?}",
+            line + 1
+        );
+    }
+    assert_eq!(actual.lines().count(), expected.lines().count(), "{name}: number of lines");
 }
 
 /// Parses a text file in batches as the page cache does: five pages at a time, fifty once the
@@ -95,7 +104,7 @@ fn paginate_txt(path: PathBuf, first_batch: u32) -> Vec<Page> {
 
 fn paginate_txt_with(path: PathBuf, first_batch: u32, config: RenderConfig) -> Vec<Page> {
     let family = reader_family();
-    let measure = FontMeasure::new(family, WidthMode::AdvanceSum);
+    let measure = FontMeasure::new(family);
     let mut parser = PlainTextParser::new(path, config);
     let mut pages = Vec::new();
     let mut batch = first_batch;
@@ -111,18 +120,10 @@ fn paginate_txt_with(path: PathBuf, first_batch: u32, config: RenderConfig) -> V
     pages
 }
 
-fn assert_same(actual: &str, expected: &str) {
-    let mismatch = actual.lines().zip(expected.lines()).enumerate().find(|(_, (a, e))| a != e);
-    if let Some((line, (ours, theirs))) = mismatch {
-        panic!("line {} differs\n  rust: {ours:?}\n  c++:  {theirs:?}", line + 1);
-    }
-    assert_eq!(actual.lines().count(), expected.lines().count(), "number of lines");
-}
-
 #[test]
-fn txt_pages_match_cpp() {
+fn txt_pages_match_the_snapshot() {
     let pages = paginate_txt(testdata("books/reference.txt"), 5);
-    assert_same(&dump(&pages, reader_family()), &golden_pages("reference.txt.txt", "TXT:"));
+    assert_snapshot("reference.txt.txt", &dump(&pages, reader_family()));
 }
 
 #[test]
@@ -137,8 +138,8 @@ fn batch_size_does_not_change_pages() {
 
 #[test]
 fn detected_language_hyphenates_without_adding_pages() {
-    let hyphenated = RenderConfig { plain_text_hyphenation: true, ..config() };
-    let plain = paginate_txt(testdata("books/reference.txt"), 0);
+    let hyphenated = config();
+    let plain = paginate_txt_with(testdata("books/reference.txt"), 0, RenderConfig { hyphenation: false, ..config() });
     let with_patterns = paginate_txt_with(testdata("books/reference.txt"), 0, hyphenated.clone());
     assert!(with_patterns.len() <= plain.len(), "{} pages with patterns, {} without", with_patterns.len(), plain.len());
     let (plain, with_patterns) = (dump(&plain, reader_family()), dump(&with_patterns, reader_family()));
