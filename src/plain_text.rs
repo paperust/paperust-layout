@@ -34,9 +34,9 @@ fn is_arabic_word(word: &[u8]) -> bool {
 /// The hyphenator for a file without markup, chosen by the letters at its start.
 ///
 /// `sample` is the start of the file after any byte order mark, in `encoding`. Without
-/// `plain_text_hyphenation` or `hyphenation` in the config only explicit hyphens break words.
+/// `hyphenation` in the config only explicit hyphens break words.
 pub fn text_hyphenator(config: &RenderConfig, encoding: Encoding, sample: &[u8]) -> Hyphenator {
-    if !(config.hyphenation && config.plain_text_hyphenation) {
+    if !config.hyphenation {
         return Hyphenator::new();
     }
     let sample = &sample[..sample.len().min(LANGUAGE_SAMPLE_BYTES)];
@@ -373,7 +373,7 @@ mod tests {
     use super::*;
     use crate::page::BlockStyle;
 
-    fn config(hyphenation: bool, plain_text_hyphenation: bool) -> RenderConfig {
+    fn config(hyphenation: bool) -> RenderConfig {
         RenderConfig {
             font_id: 0,
             line_compression: 1.0,
@@ -381,7 +381,6 @@ mod tests {
             spacing_level: 1,
             paragraph_alignment: BlockStyle::Justified,
             hyphenation,
-            plain_text_hyphenation,
             show_images: false,
             viewport_width: 464,
             viewport_height: 765,
@@ -390,7 +389,7 @@ mod tests {
 
     #[test]
     fn the_language_comes_from_the_decoded_sample() {
-        let on = config(true, true);
+        let on = config(true);
         assert_eq!(
             text_hyphenator(&on, Encoding::Utf8, "Лорем-ипсум долор сит амет".as_bytes()).language(),
             Some("ru")
@@ -405,9 +404,8 @@ mod tests {
     }
 
     #[test]
-    fn either_switch_turns_patterns_off() {
+    fn the_hyphenation_setting_turns_patterns_off() {
         let text = "Лорем-ипсум долор сит амет".as_bytes();
-        assert_eq!(text_hyphenator(&config(false, true), Encoding::Utf8, text).language(), None);
-        assert_eq!(text_hyphenator(&config(true, false), Encoding::Utf8, text).language(), None);
+        assert_eq!(text_hyphenator(&config(false), Encoding::Utf8, text).language(), None);
     }
 }

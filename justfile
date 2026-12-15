@@ -15,3 +15,8 @@ check:
 
 test:
     cargo test --workspace
+
+# Rewrite the page snapshot from the current layout: `testdata/golden/pages/reference.txt.txt` of
+# the paperust-formats checkout (PAPERUST_FORMATS_DIR).
+bless:
+    PAPERUST_BLESS=1 cargo test --workspace
