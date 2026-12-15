@@ -1,13 +1,13 @@
 # paperust-layout
 
-Line breaking, justification, pagination, the page store, plain text with its encodings, and the `ContentParser` trait.
+Line breaking, justification, pagination, plain text with its encodings, and the `ContentParser` trait.
 
 The text layout of [Paperust](https://github.com/paperust/paperust), an independent project for
 [Xteink](https://www.xteink.com) e-paper readers. It turns the words of a paragraph into
 positioned lines and stacks the lines into pages, in bounded memory, and defines the interface
 every book format implements. The parsers of [paperust-formats](https://github.com/paperust/paperust-formats) feed it, and
-[paperust-app](https://github.com/paperust/paperust/tree/main/crates/paperust-app) uses its page store and configuration to
-keep the pages of a book on the SD card.
+[paperust-app](https://github.com/paperust/paperust/tree/main/crates/paperust-app) uses its configuration and pages to
+keep the pages of a book on the SD card (its own page cache).
 
 ## Features
 
@@ -34,11 +34,6 @@ keep the pages of a book on the SD card.
 - `detect_encoding` and `Encoding`: UTF-8 (with or without a byte order mark), Windows-1251,
   KOI8-R and Windows-1252 told apart by byte statistics; ISO-8859-1 by label only
   (`Encoding::from_label`, for XML declarations and `charset`).
-- `PageStore`: an append-only file of page records with random access by page number, so only
-  the page on screen is in memory. The file starts with a header (magic, format version and the
-  caller's layout key); `open` refuses a file of another format or key, finds the pages written
-  before and drops a record cut short by a power loss; `sync` makes appended pages durable on
-  FAT.
 - `RenderConfig`: everything that determines pagination (font, line compression, indent,
   paragraph spacing, alignment, hyphenation, images, viewport). `cache_key` hashes every field
   and `LAYOUT_VERSION` in a fixed order; `LAYOUT_VERSION` changes whenever the crate lays the
@@ -52,9 +47,6 @@ keep the pages of a book on the SD card.
   at a character boundary.
 - `MAX_SECTIONS` (1000) chapters are kept per book and `MAX_SECTION_TITLE_BYTES` (120) bytes per
   title; `Section::push_title_word` enforces the second, the format parsers the first.
-- `PageStore` reads records through a bounds-checked cursor: a truncated record, an unknown
-  element kind, block style or font style, or a length that does not match the index is an
-  `io::Error`, not a panic.
 - No `unsafe` code (`unsafe_code = "forbid"` in `[workspace.lints.rust]`), and no `unwrap`,
   `expect` or `panic!` outside tests.
 - The crate has no fuzz targets of its own; the `txt` target and the hostile books of
@@ -148,7 +140,7 @@ without adding pages.
 
 The goldens are regenerated in paperust-formats with `just oracle`, which builds `reader-test`
 from a `papyrix-reader` checkout next to the repositories (or `PAPYRIX_CPP`) in Docker. The unit
-tests in `src/` cover encoding detection, the shaped measure, line breaking and the page store.
+tests in `src/` cover encoding detection, the shaped measure and line breaking.
 
 ## Paperust dependencies
 

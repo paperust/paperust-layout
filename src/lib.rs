@@ -11,7 +11,6 @@ mod content;
 mod encoding;
 mod measure;
 mod page;
-mod page_store;
 mod parsed_text;
 mod plain_text;
 
@@ -20,6 +19,5 @@ pub use content::{ContentParser, MAX_SECTION_TITLE_BYTES, MAX_SECTIONS, Section}
 pub use encoding::{Encoding, detect_encoding};
 pub use measure::{FontMeasure, TextMeasure, WidthMode};
 pub use page::{BlockStyle, LineWord, Page, PageElement, TextLine};
-pub use page_store::PageStore;
 pub use parsed_text::{LayoutContext, MAX_WORDS_PER_BLOCK, ParsedText};
 pub use plain_text::{PlainTextParser, text_hyphenator};
