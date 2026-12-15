@@ -6,7 +6,7 @@ The text layout of [Paperust](https://github.com/paperust/paperust), an independ
 [Xteink](https://www.xteink.com) e-paper readers. It turns the words of a paragraph into
 positioned lines and stacks the lines into pages, in bounded memory, and defines the interface
 every book format implements. The parsers of [paperust-formats](https://github.com/paperust/paperust-formats) feed it, and
-[paperust-app](https://github.com/paperust/paperust-app) uses its page store and configuration to
+[paperust-app](https://github.com/paperust/paperust/tree/main/crates/paperust-app) uses its page store and configuration to
 keep the pages of a book on the SD card.
 
 ## Features
@@ -154,7 +154,7 @@ Depends on (normal dependencies):
 [paperust-hyphen](https://github.com/paperust/paperust-hyphen).
 
 Used by [paperust-formats](https://github.com/paperust/paperust-formats) and
-[paperust-app](https://github.com/paperust/paperust-app).
+[paperust-app](https://github.com/paperust/paperust/tree/main/crates/paperust-app).
 
 ## Documentation
 
