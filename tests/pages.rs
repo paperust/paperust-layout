@@ -6,8 +6,9 @@
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
-use paperust_fonts::{FontFamily, Style, builtin};
+use paperust_fonts::{EpdFont, FontFamily, Style};
 use paperust_layout::{BlockStyle, ContentParser, FontMeasure, Page, PlainTextParser, RenderConfig, WidthMode};
 use paperust_text::Codepoints;
 
@@ -15,14 +16,34 @@ fn testdata(path: &str) -> PathBuf {
     PathBuf::from(concat!(env!("PAPERUST_FORMATS_DIR"), "/testdata")).join(path)
 }
 
+/// The reader font of the tests: Roboto with 2 bits per pixel at the small reader size of the
+/// Paperust firmware, with bold and italic (bold stands in for bold-italic). The faces are copies
+/// in `testdata/fonts/`; the layout and the goldens depend on their metrics.
 fn reader_family() -> &'static FontFamily<'static> {
-    &builtin::families().iter().find(|(id, _)| *id == builtin::READER_SMALL).expect("reader font").1
+    static FAMILY: OnceLock<FontFamily<'static>> = OnceLock::new();
+    FAMILY.get_or_init(|| {
+        let face = |bytes: &'static [u8]| EpdFont::parse(bytes).expect("test font");
+        let bold =
+            face(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/fonts/reader_small_bold.epdfont")));
+        FontFamily {
+            regular: face(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/fonts/reader_small.epdfont"))),
+            italic: Some(face(include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/testdata/fonts/reader_small_italic.epdfont"
+            )))),
+            bold_italic: Some(bold.clone()),
+            bold: Some(bold),
+        }
+    })
 }
+
+/// The identifier of that font in the firmware; the layout records it in the cache key only.
+const READER_SMALL: i32 = -1_039_698_260;
 
 /// The configuration `reader-test` uses: the X4 portrait viewport with a status bar.
 fn config() -> RenderConfig {
     RenderConfig {
-        font_id: builtin::READER_SMALL,
+        font_id: READER_SMALL,
         line_compression: 1.0,
         indent_level: 0,
         spacing_level: 1,

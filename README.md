@@ -135,7 +135,11 @@ configuration and runs `nix develop -c just check`.
 
 ## Test data and oracles
 
-This repository has no test data, goldens or oracle of its own. `tests/pages.rs` paginates
+This repository has no goldens or oracle of its own. Its only test data is `testdata/fonts`:
+the small reader face of the Paperust firmware (Roboto, 2 bits per pixel) in regular, bold and
+italic, copied from
+[paperust-builtin-fonts](https://github.com/paperust/paperust/tree/main/crates/paperust-builtin-fonts),
+which the tests measure with. `tests/pages.rs` paginates
 `testdata/books/reference.txt` of paperust-formats with `PlainTextParser` and compares the pages
 line by line with `testdata/golden/pages/reference.txt.txt` there, a dump of the C++ `reader-test`
 tool measured in `WidthMode::AdvanceSum`. It also checks that batches of 1, 5 and unlimited pages

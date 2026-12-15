@@ -60,7 +60,7 @@ impl TextMeasure for FontMeasure<'_> {
 
 #[cfg(test)]
 mod tests {
-    use paperust_fonts::builtin;
+    use paperust_fonts::EpdFont;
 
     use super::*;
 
@@ -68,7 +68,9 @@ mod tests {
     /// `reader-test` measure does not shape.
     #[test]
     fn measures_shaped_words_as_the_renderer() {
-        let family = &builtin::families().iter().find(|(id, _)| *id == builtin::READER_SMALL).unwrap().1;
+        // The small reader face of the firmware (Roboto, 2 bits per pixel), copied for the tests.
+        let regular = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/fonts/reader_small.epdfont"));
+        let family = &FontFamily::new(EpdFont::parse(regular).unwrap());
         let firmware = FontMeasure::new(family, WidthMode::BoundingBox);
         let tool = FontMeasure::new(family, WidthMode::AdvanceSum);
         let font = family.font(Style::Regular);
