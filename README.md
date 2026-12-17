@@ -24,6 +24,16 @@ keep the pages of a book on the SD card (its own page cache).
   the drawn glyphs, with Arabic and Thai shaped.
 - `Page`, `PageElement` (a `Line` of `LineWord`s, or an `Image` with the path of a converted
   BMP), `TextLine` with the range of source words it holds.
+- `Paginator`: the one page filler of the document events of
+  [paperust-doc](https://github.com/paperust/paperust-doc). It pulls events from an `EventSource`
+  and lays them out: a `ParsedText` per block (alignment from the event or the reader's setting,
+  inline styles to font styles, the language's hyphenation patterns when
+  `RenderConfig::hyphenation` is on, right-to-left from a `Direction` event on), the paragraph
+  spacing after a block with words, page breaks, and a page limit per batch after which it
+  continues exactly where it stopped. The work of an event is a short queue of steps, so it
+  never keeps borrowed event text and the batch size does not change the pages.
+  `Paginated` pairs a source with it as a `ContentParser`. Plain text goes through it; the other
+  formats move onto it one by one (`docs/DOC_IR.md` of the paperust repository).
 - `ContentParser`: the trait of a book parser, resumable in batches: `parse_pages` with a page
   limit and a `should_abort` callback, `has_more_content`, `progress` and `sections`
   (`Section`: the first page and title of a chapter).
@@ -140,10 +150,14 @@ that hyphenation patterns chosen from the text change line breaks without adding
 
 The page snapshots are the project's own (architecture review, D2: no parity with PapyriX) and
 live in paperust-formats. The unit tests in `src/` cover encoding detection, the shaped measure and line breaking.
+`tests/paginator.rs` lays out scripted event sources with a monospace measure: batch sizes,
+every word placed once and inside the line, styles, alignment, page breaks, blocks left open,
+direction, language, failing and aborting sources, pauses and long paragraphs.
 
 ## Paperust dependencies
 
 Depends on (normal dependencies):
+[paperust-doc](https://github.com/paperust/paperust-doc),
 [paperust-text](https://github.com/paperust/paperust-text),
 [paperust-fonts](https://github.com/paperust/paperust-fonts),
 [paperust-hyphen](https://github.com/paperust/paperust-hyphen).
