@@ -16,6 +16,7 @@ include = ["/src", "/Cargo.toml", "/README.md", "/LICENSE-*", "/NOTICE"]
 # published; until then `[patch]` in the shared `../.cargo/config.toml` builds the sibling
 # checkouts (paperust/tools/siblings/config.toml, see README.md).
 [dependencies]
+paperust-doc = { git = "https://github.com/paperust/paperust-doc" }
 paperust-fonts = { git = "https://github.com/paperust/paperust-fonts" }
 paperust-hyphen = { git = "https://github.com/paperust/paperust-hyphen" }
 paperust-text = { git = "https://github.com/paperust/paperust-text" }
