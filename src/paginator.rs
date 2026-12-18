@@ -9,9 +9,13 @@
 //! add the spacing, ...). When the page limit stops a step, the step stays at the front of the
 //! queue and the next batch begins with it; the next event is pulled only when the queue is
 //! empty. The text of a run is copied once, into one buffer of at most `MAX_RUN_BYTES`, and its
-//! words go into the block from there (a run of one word moves in as it is). So the paginator never holds borrowed event text, and its
-//! state between batches is the page being filled, the open block, the rest of one run and that
-//! queue.
+//! words go into the block from there (a run of one word moves in as it is). So the paginator
+//! never holds borrowed event text, and its state between batches is the page being filled, the
+//! open block, the rest of one run and that queue.
+//!
+//! Formats differ in a few rules of the page filling; each such rule is an option of the
+//! paginator, set by the format that needs it, so that every format keeps its pages
+//! ([`LongBlocks`]).
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -22,7 +26,7 @@ use paperust_fonts::Style;
 use paperust_hyphen::Hyphenator;
 
 use crate::config::RenderConfig;
-use crate::content::ContentParser;
+use crate::content::{ContentParser, MAX_SECTIONS, Section};
 use crate::measure::TextMeasure;
 use crate::page::{BlockStyle, Page, PageElement, TextLine};
 use crate::parsed_text::{LayoutContext, MAX_WORDS_PER_BLOCK, ParsedText};
@@ -44,6 +48,9 @@ enum Step {
     Words,
     /// Lays out every word of the open block, its last line too.
     Drain,
+    /// Lays out the complete lines of the open block; its last line waits for more words
+    /// ([`LongBlocks::KeepLastLine`]).
+    Keep,
     /// Goes on with the open block in a fresh `ParsedText`: a paragraph longer than
     /// [`MAX_WORDS_PER_BLOCK`] words is laid out in such pieces.
     Continue,
@@ -79,6 +86,8 @@ struct Batch<'a> {
     on_page: &'a mut dyn FnMut(Page),
     max_pages: u32,
     created: u32,
+    /// Pages emitted since the start of the document.
+    total: u32,
     line_height: i32,
     viewport_height: i32,
 }
@@ -100,6 +109,7 @@ impl Batch<'_> {
     fn complete_page(&mut self, sheet: &mut Sheet) -> bool {
         (self.on_page)(std::mem::take(&mut sheet.page));
         self.created += 1;
+        self.total += 1;
         sheet.y = 0;
         self.max_pages == 0 || self.created < self.max_pages
     }
@@ -115,13 +125,16 @@ enum Drained {
     Aborted,
 }
 
-/// Lays out every word of `block`. Lines go to the page until the page limit is reached; the
-/// line breaking then stops after the line that started the next page.
+/// Lays out the words of `block`, its last line too if `include_last_line`. Lines go to the page
+/// until the page limit is reached; the line breaking then stops after the line that started the
+/// next page. `first_page` gets the page of the first line placed, if it has none yet.
 fn drain(
     block: &mut ParsedText,
+    include_last_line: bool,
     context: &LayoutContext,
     sheet: &mut Sheet,
     batch: &mut Batch,
+    first_page: &mut Option<u32>,
     should_abort: &mut dyn FnMut() -> bool,
 ) -> Drained {
     if block.is_empty() {
@@ -131,11 +144,14 @@ fn drain(
     let completed = block.layout_and_extract_lines(
         context,
         &mut |line| {
-            if within_limit.get() && !batch.add_line(sheet, line) {
-                within_limit.set(false);
+            if within_limit.get() {
+                if !batch.add_line(sheet, line) {
+                    within_limit.set(false);
+                }
+                first_page.get_or_insert(batch.total);
             }
         },
-        true,
+        include_last_line,
         &mut || !within_limit.get() || should_abort(),
     );
     match (within_limit.get(), completed) {
@@ -154,6 +170,21 @@ fn font_style(style: InlineStyle) -> Style {
     }
 }
 
+/// How a block that grows past [`MAX_WORDS_PER_BLOCK`] words is laid out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LongBlocks {
+    /// Plain text: once the block holds [`MAX_WORDS_PER_BLOCK`] words it is laid out, its last
+    /// line too, and the block goes on in a fresh piece, which indents its first line again.
+    #[default]
+    Cut,
+    /// Markdown: at a [`Event::SoftBreak`], a block of [`MAX_WORDS_PER_BLOCK`] words or more
+    /// lays out its complete lines, and its last line waits for the words that follow. The block
+    /// is not cut, so nothing shows where this happened, except that the line breaking works in
+    /// windows of [`MAX_WORDS_PER_BLOCK`] words, each but the last ending its line. Between soft
+    /// breaks the block takes every word, so the source bounds it by breaking long lines.
+    KeepLastLine,
+}
+
 /// Lays out the events of a document into pages, a batch at a time.
 ///
 /// What it does with each event:
@@ -164,17 +195,20 @@ fn font_style(style: InlineStyle) -> Style {
 ///   [`Align::Default`] is the reader's paragraph setting; the first line is indented by the
 ///   setting.
 /// - `Run`: its words join the open block (a paragraph opens for words outside any block). A
-///   block that reaches [`MAX_WORDS_PER_BLOCK`] words is laid out at once and the paragraph goes
-///   on in a fresh piece, which indents its first line again. `glue` is not followed yet: the
-///   run starts a new word.
+///   block that grows past [`MAX_WORDS_PER_BLOCK`] words is laid out as [`LongBlocks`] says.
+///   `glue` is not followed yet: the run starts a new word.
 /// - `LineBreak`: lays out the words of the open block and goes on in a fresh piece, as a block
-///   that reaches [`MAX_WORDS_PER_BLOCK`] words does: no spacing, the first line indented.
+///   that reaches [`MAX_WORDS_PER_BLOCK`] words does with [`LongBlocks::Cut`]: no spacing, the
+///   first line indented.
+/// - `SoftBreak`: nothing, except with [`LongBlocks::KeepLastLine`].
 /// - `BlockEnd`: lays out the block and adds the paragraph spacing after a block with words.
+/// - `Chapter`: the open block starts a chapter, listed by [`Paginator::sections`] with the page
+///   of the block's first line, up to [`MAX_SECTIONS`].
 /// - `PageBreak`: lays out the words so far and ends the page.
 /// - `Image` and `Anchor`: ignored so far; no format that emits them is paginated here yet.
 ///
-/// These are the rules of the plain text parser this paginator replaced, kept so that its
-/// pages stay the same; see `docs/DOC_IR.md` of the paperust repository.
+/// These are the rules of the parsers this paginator replaced (plain text, Markdown), kept so
+/// that their pages stay the same; see `docs/DOC_IR.md` of the paperust repository.
 pub struct Paginator {
     config: RenderConfig,
     hyphenator: Hyphenator,
@@ -191,6 +225,14 @@ pub struct Paginator {
     steps: VecDeque<Step>,
     finished: bool,
     error: Option<io::Error>,
+    long_blocks: LongBlocks,
+    /// Pages emitted since the start of the document.
+    pages: u32,
+    /// The page of the first line of the open block, once it has one.
+    block_page: Option<u32>,
+    /// The title of the chapter the open block starts, until its first line is placed.
+    chapter: Option<String>,
+    sections: Vec<Section>,
 }
 
 impl Paginator {
@@ -208,7 +250,24 @@ impl Paginator {
             steps: VecDeque::with_capacity(MAX_STEPS),
             finished: false,
             error: None,
+            long_blocks: LongBlocks::Cut,
+            pages: 0,
+            block_page: None,
+            chapter: None,
+            sections: Vec::new(),
         }
+    }
+
+    /// Lays out blocks longer than [`MAX_WORDS_PER_BLOCK`] words by `rule`.
+    pub fn with_long_blocks(mut self, rule: LongBlocks) -> Self {
+        self.long_blocks = rule;
+        self
+    }
+
+    /// The chapters so far, with the pages of their first lines counted from the start of the
+    /// document.
+    pub fn sections(&self) -> &[Section] {
+        &self.sections
     }
 
     /// True once the last page is emitted.
@@ -258,32 +317,35 @@ impl Paginator {
             on_page,
             max_pages,
             created: 0,
+            total: self.pages,
             line_height: self.config.line_height(measure.line_height()),
             viewport_height: i32::from(self.config.viewport_height),
         };
         let mut events = 0u32;
-        loop {
+        let ok = loop {
             match self.run_steps(&mut batch, measure, should_abort) {
                 Outcome::Idle => {}
-                Outcome::Full => return true,
-                Outcome::Aborted => return false,
+                Outcome::Full => break true,
+                Outcome::Aborted => break false,
             }
             if self.finished {
-                return true;
+                break true;
             }
             events += 1;
             if events.is_multiple_of(EVENTS_PER_ABORT_CHECK) && should_abort() {
-                return false;
+                break false;
             }
             match source.next_event() {
                 Err(error) => {
                     self.error = Some(error);
-                    return false;
+                    break false;
                 }
                 Ok(None) => self.steps.extend([Step::Drain, Step::Finish]),
                 Ok(Some(located)) => self.take(located.event),
             }
-        }
+        };
+        self.pages = batch.total;
+        ok
     }
 
     /// Turns an event into steps, or applies it at once when it places nothing.
@@ -322,6 +384,21 @@ impl Paginator {
                     self.steps.extend([Step::Drain, Step::Continue]);
                 }
             }
+            Event::SoftBreak => {
+                if self.long_blocks == LongBlocks::KeepLastLine
+                    && self.block.as_ref().is_some_and(|block| block.len() >= MAX_WORDS_PER_BLOCK)
+                {
+                    self.steps.push_back(Step::Keep);
+                }
+            }
+            Event::Chapter(title) => {
+                if self.open.is_some() {
+                    match self.block_page {
+                        Some(page) => self.add_section(page, title.to_string()),
+                        None => self.chapter = Some(title.to_string()),
+                    }
+                }
+            }
             Event::PageBreak => self.steps.extend([Step::Drain, Step::PageBreak]),
             Event::BlockEnd => self.end_block(),
             Event::Image(_) | Event::Anchor(_) => {}
@@ -338,6 +415,12 @@ impl Paginator {
             self.steps.extend([Step::Drain, Step::Spacing]);
         }
         self.steps.push_back(Step::Close);
+    }
+
+    fn add_section(&mut self, page: u32, title: String) {
+        if self.sections.len() < MAX_SECTIONS {
+            self.sections.push(Section { page, title });
+        }
     }
 
     fn new_block(&self, block: Block) -> ParsedText {
@@ -364,6 +447,7 @@ impl Paginator {
                 Step::Open(block) => {
                     self.block = Some(self.new_block(block));
                     self.open = Some(block);
+                    (self.block_page, self.chapter) = (None, None);
                 }
                 Step::Words => {
                     let open = *self.open.get_or_insert(Block::PARAGRAPH);
@@ -380,7 +464,7 @@ impl Paginator {
                         };
                         block.add_word(word, self.run_style);
                         self.cursor = end;
-                        if block.len() >= MAX_WORDS_PER_BLOCK {
+                        if self.long_blocks == LongBlocks::Cut && block.len() >= MAX_WORDS_PER_BLOCK {
                             if next_word(&self.run, end).is_some() {
                                 self.steps.push_front(Step::Words);
                             }
@@ -390,21 +474,30 @@ impl Paginator {
                         }
                     }
                 }
-                Step::Drain => {
+                Step::Drain | Step::Keep => {
                     let Some(block) = self.block.as_mut() else { continue };
                     let hyphenator = self.hyphenator;
                     let context =
                         LayoutContext { measure, hyphenator: &hyphenator, viewport_width: self.config.viewport_width };
-                    match drain(block, &context, &mut self.sheet, batch, should_abort) {
+                    let whole = matches!(step, Step::Drain);
+                    let drained =
+                        drain(block, whole, &context, &mut self.sheet, batch, &mut self.block_page, should_abort);
+                    let left = !block.is_empty();
+                    if let Some(page) = self.block_page
+                        && let Some(title) = self.chapter.take()
+                    {
+                        self.add_section(page, title);
+                    }
+                    match drained {
                         Drained::Done => {}
                         Drained::Full => {
-                            if !block.is_empty() {
-                                self.steps.push_front(Step::Drain);
+                            if left {
+                                self.steps.push_front(step);
                             }
                             return Outcome::Full;
                         }
                         Drained::Aborted => {
-                            self.steps.push_front(Step::Drain);
+                            self.steps.push_front(step);
                             return Outcome::Aborted;
                         }
                     }
@@ -418,6 +511,7 @@ impl Paginator {
                 Step::Close => {
                     self.open = None;
                     self.block = None;
+                    (self.block_page, self.chapter) = (None, None);
                 }
                 Step::PageBreak => {
                     if !self.sheet.page.elements.is_empty() && !batch.complete_page(&mut self.sheet) {
@@ -427,6 +521,7 @@ impl Paginator {
                 Step::Finish => {
                     if !self.sheet.page.elements.is_empty() {
                         (batch.on_page)(std::mem::take(&mut self.sheet.page));
+                        batch.total += 1;
                     }
                     self.finished = true;
                     self.steps.clear();
@@ -455,6 +550,12 @@ impl<S: EventSource> Paginated<S> {
         Self { source, paginator: Paginator::new(config) }
     }
 
+    /// Lays out blocks longer than [`MAX_WORDS_PER_BLOCK`] words by `rule`.
+    pub fn with_long_blocks(mut self, rule: LongBlocks) -> Self {
+        self.paginator = self.paginator.with_long_blocks(rule);
+        self
+    }
+
     /// The error of the source that stopped the last batch, if one did.
     pub fn last_error(&self) -> Option<&io::Error> {
         self.paginator.last_error()
@@ -479,5 +580,9 @@ impl<S: EventSource> ContentParser for Paginated<S> {
     fn progress(&self) -> (u64, u64) {
         let progress = self.source.progress();
         (progress.done, progress.total)
+    }
+
+    fn sections(&self) -> &[Section] {
+        self.paginator.sections()
     }
 }
