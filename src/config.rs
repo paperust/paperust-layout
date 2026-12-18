@@ -39,19 +39,25 @@ pub struct Typesetting {
     /// word ends at the right edge. Off, they are dropped, as in version 2: the last word ends up
     /// to a pixel per gap short of the edge.
     pub spread_leftover: bool,
+    /// The first-line indent is space the line keeps before its first word (after it, from
+    /// the right, in a right-to-left line), as wide as the en and em spaces of the setting in
+    /// the font ([`crate::TextMeasure::indent_width`]). Off, the layout puts those spaces into
+    /// the text of the first word, as in version 2: a font without them draws `?`, and a
+    /// right-to-left line has its indent on the left of its first word.
+    pub indent_box: bool,
 }
 
 impl Typesetting {
     /// Every rule on: the pages of the current version.
-    pub const CURRENT: Self = Self { hyphen_flag: true, spread_leftover: true };
+    pub const CURRENT: Self = Self { hyphen_flag: true, spread_leftover: true, indent_box: true };
 
     /// Every rule off: the pages of version 2.
-    pub const VERSION_2: Self = Self { hyphen_flag: false, spread_leftover: false };
+    pub const VERSION_2: Self = Self { hyphen_flag: false, spread_leftover: false, indent_box: false };
 
     /// The rules as bits, in a fixed order, for a cache key.
     pub fn bits(&self) -> u32 {
-        let Self { hyphen_flag, spread_leftover } = *self;
-        u32::from(hyphen_flag) | u32::from(spread_leftover) << 1
+        let Self { hyphen_flag, spread_leftover, indent_box } = *self;
+        u32::from(hyphen_flag) | u32::from(spread_leftover) << 1 | u32::from(indent_box) << 2
     }
 }
 

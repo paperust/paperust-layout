@@ -9,7 +9,7 @@ use paperust_hyphen::Hyphenator;
 use paperust_text::{Codepoints, Scripts};
 
 use crate::config::Typesetting;
-use crate::measure::TextMeasure;
+use crate::measure::{TextMeasure, indent_text};
 use crate::page::{BlockStyle, LineWord, TextLine};
 
 /// Upper bound on the words laid out in one pass. A longer block is laid out in windows of this
@@ -158,6 +158,9 @@ pub struct ParsedText {
     style: BlockStyle,
     indent_level: u8,
     indent_applied: bool,
+    /// The indent the first line of the block keeps before its first word, until that line is
+    /// laid out ([`Typesetting::indent_box`]).
+    indent: i32,
     hyphenation: bool,
     rtl: bool,
     typesetting: Typesetting,
@@ -171,6 +174,7 @@ impl ParsedText {
             style,
             indent_level,
             indent_applied: false,
+            indent: 0,
             hyphenation,
             rtl,
             typesetting: Typesetting::CURRENT,
@@ -347,6 +351,7 @@ impl ParsedText {
             let mut window = ParsedText::new(self.style, self.indent_level, self.hyphenation, self.rtl)
                 .with_typesetting(self.typesetting);
             window.indent_applied = self.indent_applied;
+            window.indent = self.indent;
             window.words = std::mem::replace(&mut self.words, rest);
 
             // Only the final window honours `include_last_line`; earlier windows must emit their
@@ -358,6 +363,7 @@ impl ParsedText {
 
             // The indent may not have been consumed if the window was aborted before its first line.
             self.indent_applied = window.indent_applied;
+            self.indent = window.indent;
 
             // Take back the words the window did not consume: an abort, or a deferred last line.
             while let Some(word) = window.words.pop_back() {
@@ -375,24 +381,24 @@ impl ParsedText {
         true
     }
 
-    /// Indents the first line with em and en spaces in front of the first word.
-    fn apply_indentation(&mut self) {
+    /// Indents the first line: space before its first word, or em and en spaces in the text of
+    /// that word, as version 2 did.
+    fn apply_indentation(&mut self, measure: &dyn TextMeasure) {
         if self.indent_level == 0 || self.indent_applied || self.style == BlockStyle::Center {
             return;
         }
         let Some(first) = self.words.front_mut() else { return };
         self.indent_applied = true;
-        let indent: &str = match self.indent_level {
-            2 => "\u{2003}",
-            3 => "\u{2003}\u{2002}",
-            _ => "\u{2002}",
-        };
-        first.text.splice(0..0, indent.bytes());
+        if self.typesetting.indent_box {
+            self.indent = measure.indent_width(self.indent_level).max(0);
+        } else {
+            first.text.splice(0..0, indent_text(self.indent_level).bytes());
+        }
     }
 
     /// Measures every word without its soft hyphens and stores the stripped text.
     fn calculate_word_widths(&mut self, context: &LayoutContext) -> Vec<u16> {
-        self.apply_indentation();
+        self.apply_indentation(context.measure);
         self.words
             .iter_mut()
             .map(|word| {
@@ -414,16 +420,20 @@ impl ParsedText {
         should_abort: &mut dyn FnMut() -> bool,
     ) -> Option<Vec<usize>> {
         let mut breaks = Vec::new();
-        // The first word of a line has no space before it.
-        let mut line_width = -space_width;
+        // The first word of a line has no space before it; the first line of the block may
+        // keep its indent before it.
+        let mut indent = self.indent;
+        let mut line_width = indent - space_width;
         let mut index = 0;
         while index < widths.len() {
             if index.is_multiple_of(200) && should_abort() {
                 return None;
             }
             let word_width = i32::from(widths[index]);
-            if line_width + word_width + space_width > page_width && line_width > 0 {
+            // A line with a word in it.
+            if line_width + word_width + space_width > page_width && line_width - indent > 0 {
                 let remaining = page_width - line_width - space_width;
+                indent = 0;
                 if remaining > 0 && self.try_split_word_for_line_end(context, remaining, index, widths) {
                     // The first piece ends this line; the rest starts the next one.
                     breaks.push(index + 1);
@@ -505,13 +515,15 @@ impl ParsedText {
             return;
         }
         let line_widths = &widths[last_break..line_break];
+        // The indent of the first line of the block, once.
+        let indent = if break_index == 0 { std::mem::take(&mut self.indent) } else { 0 };
 
         // Punctuation that attaches to the previous word does not open a gap.
         let width_sum: i32 = line_widths.iter().map(|width| i32::from(*width)).sum();
         let gap_count =
             self.words.iter().take(word_count).skip(1).filter(|word| !is_attaching_punctuation(&word.text)).count()
                 as i32;
-        let spare_space = page_width - width_sum;
+        let spare_space = page_width - indent - width_sum;
         let is_last_line = break_index == breaks.len() - 1;
         let justified = self.style == BlockStyle::Justified && !is_last_line && gap_count >= 1;
         let spacing = if justified { spare_space / gap_count } else { space_width };
@@ -541,7 +553,7 @@ impl ParsedText {
 
         let mut words = Vec::with_capacity(word_count);
         if self.rtl {
-            let mut x = page_width;
+            let mut x = page_width - indent;
             if style == BlockStyle::Center {
                 x -= (spare_space - gap_count * spacing).max(0) / 2;
             }
@@ -553,11 +565,12 @@ impl ParsedText {
             }
         } else {
             let free_space = (spare_space - gap_count * space_width).max(0);
-            let mut x = match style {
-                BlockStyle::Right => free_space,
-                BlockStyle::Center => free_space / 2,
-                BlockStyle::Justified | BlockStyle::Left => 0,
-            };
+            let mut x = indent
+                + match style {
+                    BlockStyle::Right => free_space,
+                    BlockStyle::Center => free_space / 2,
+                    BlockStyle::Justified | BlockStyle::Left => 0,
+                };
             for (index, word) in line.into_iter().enumerate() {
                 let style = word.style;
                 words.push(LineWord { text: word.into_shown(), x: x.min(page_width) as u16, style });
@@ -713,6 +726,10 @@ mod tests {
         fn line_height(&self) -> i32 {
             20
         }
+
+        fn indent_width(&self, level: u8) -> i32 {
+            indent_text(level).chars().count() as i32 * 10
+        }
     }
 
     fn layout(block: &mut ParsedText, width: u16, hyphenator: &Hyphenator, include_last: bool) -> Vec<TextLine> {
@@ -828,6 +845,10 @@ mod tests {
 
         fn line_height(&self) -> i32 {
             20
+        }
+
+        fn indent_width(&self, level: u8) -> i32 {
+            i32::from(level) * 5
         }
     }
 
@@ -1010,7 +1031,30 @@ mod tests {
             block.add_word(word.as_bytes().to_vec(), Style::Regular, SourcePos::START);
         }
         let lines = layout(&mut block, 80, &Hyphenator::new(), true);
+        // 10 px of indent, then the words: "bbb" fits after "aaa", not "ccc".
+        assert_eq!(texts(&lines), ["aaa bbb", "ccc"]);
+        assert_eq!(lines[0].words.iter().map(|word| word.x).collect::<Vec<_>>(), [10, 50]);
+        assert_eq!(lines[1].words[0].x, 0);
+        // Version 2 put an em space into the first word.
+        let mut block = ParsedText::new(BlockStyle::Left, 2, true, false).with_typesetting(Typesetting::VERSION_2);
+        for word in ["aaa", "bbb", "ccc"] {
+            block.add_word(word.as_bytes().to_vec(), Style::Regular, SourcePos::START);
+        }
+        let lines = layout(&mut block, 80, &Hyphenator::new(), true);
         assert_eq!(lines[0].words[0].text, "\u{2003}aaa".as_bytes());
+        assert_eq!(lines[0].words.iter().map(|word| word.x).collect::<Vec<_>>(), [0, 50]);
         assert_eq!(lines[1].words[0].text, b"ccc");
+    }
+
+    /// A right-to-left line keeps its indent on the right, where it starts.
+    #[test]
+    fn right_to_left_lines_indent_on_the_right() {
+        let mut block = ParsedText::new(BlockStyle::Justified, 2, true, true);
+        for word in ["aaa", "bbb", "ccc"] {
+            block.add_word(word.as_bytes().to_vec(), Style::Regular, SourcePos::START);
+        }
+        let lines = layout(&mut block, 80, &Hyphenator::new(), true);
+        // The first word ends 10 px from the right edge, the gap takes the rest of the line.
+        assert_eq!(lines[0].words.iter().map(|word| word.x).collect::<Vec<_>>(), [40, 0]);
     }
 }

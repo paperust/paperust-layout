@@ -10,6 +10,19 @@ pub trait TextMeasure {
     fn space_width(&self) -> i32;
     /// Distance between baselines.
     fn line_height(&self) -> i32;
+    /// Width of the first-line indent of a level of the settings: 1 an en space, 2 an em space,
+    /// 3 both ([`crate::LayoutSettings::indent_level`]).
+    fn indent_width(&self, level: u8) -> i32;
+}
+
+/// The spaces of the first-line indent of a level, as version 2 put them into the first word.
+pub(crate) fn indent_text(level: u8) -> &'static str {
+    match level {
+        0 => "",
+        2 => "\u{2003}",
+        3 => "\u{2003}\u{2002}",
+        _ => "\u{2002}",
+    }
 }
 
 /// [`TextMeasure`] over a font family, measuring words as the renderer draws them: the bounding
@@ -36,6 +49,15 @@ impl TextMeasure for FontMeasure<'_> {
 
     fn line_height(&self) -> i32 {
         i32::from(self.family.regular.advance_y())
+    }
+
+    /// The advances of the en and em spaces of the regular face; a face without an em space
+    /// takes the advance of `M`, or the line height, and one without an en space half of that.
+    fn indent_width(&self, level: u8) -> i32 {
+        let advance = |cp: u32| self.family.glyph(cp, Style::Regular).map(|glyph| i32::from(glyph.advance_x));
+        let em = advance(0x2003).or_else(|| advance(u32::from(b'M'))).unwrap_or_else(|| self.line_height());
+        let en = advance(0x2002).unwrap_or(em / 2);
+        indent_text(level).chars().map(|space| if space == '\u{2003}' { em } else { en }).sum()
     }
 }
 

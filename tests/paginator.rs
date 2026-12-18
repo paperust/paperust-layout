@@ -27,6 +27,10 @@ impl TextMeasure for Monospace {
     fn line_height(&self) -> i32 {
         20
     }
+
+    fn indent_width(&self, level: u8) -> i32 {
+        8 * i32::from(level.div_ceil(2))
+    }
 }
 
 /// An event that owns its text.
@@ -577,7 +581,8 @@ fn a_long_paragraph_is_laid_out_in_pieces_that_indent_again() {
     let indented = pages
         .iter()
         .flat_map(Page::lines)
-        .filter(|(line, ..)| line.words.first().is_some_and(|word| word.text.starts_with("\u{2003}".as_bytes())))
+        // The indent is space before the first word of a line.
+        .filter(|(line, ..)| line.words.first().is_some_and(|word| word.x > 0))
         .count();
     // Pieces of 512, 512 and 76 words.
     assert_eq!(indented, 3);
@@ -638,7 +643,8 @@ fn indented_lines(pages: &[Page]) -> usize {
     pages
         .iter()
         .flat_map(Page::lines)
-        .filter(|(line, ..)| line.words.first().is_some_and(|word| word.text.starts_with("\u{2003}".as_bytes())))
+        // The indent is space before the first word of a line.
+        .filter(|(line, ..)| line.words.first().is_some_and(|word| word.x > 0))
         .count()
 }
 
@@ -890,7 +896,9 @@ fn an_empty_line_moves_the_next_line_down() {
     ];
     let config = LayoutSettings { indent_level: 2, viewport_height: 200, ..config() };
     let pages = paginate(events, config, 0);
-    assert_eq!(lines(&pages), ["0: \u{2003}one", "60: \u{2003}two", "100: \u{2003}three", "--"]);
+    assert_eq!(lines(&pages), ["0: one", "60: two", "100: three", "--"]);
+    // Each indented by an em.
+    assert!(pages.iter().flat_map(Page::lines).all(|(line, ..)| line.words[0].x == 8));
 }
 
 #[test]
