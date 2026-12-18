@@ -5,16 +5,19 @@
 //! number of pages, to continue later exactly where it stopped. [`Paginated`] pairs it with a
 //! source as a [`ContentParser`].
 //!
-//! The work an event causes is a short queue of steps (add a word, lay out the block, add the
-//! spacing, ...). When the page limit stops a step, the step stays at the front of the queue and
-//! the next batch begins with it; the next event is pulled only when the queue is empty. So the
-//! paginator never holds borrowed event text, and its state between batches is the page being
-//! filled, the open block and that queue.
+//! The work an event causes is a short queue of steps (add the words of a run, lay out the block,
+//! add the spacing, ...). When the page limit stops a step, the step stays at the front of the
+//! queue and the next batch begins with it; the next event is pulled only when the queue is
+//! empty. The text of a run is copied once, into one buffer of at most `MAX_RUN_BYTES`, and its
+//! words go into the block from there. So the paginator never holds borrowed event text, and its
+//! state between batches is the page being filled, the open block, the rest of one run and that
+//! queue.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
+use std::io;
 
-use paperust_doc::{Align, Block, Direction, Event, EventSource, InlineStyle};
+use paperust_doc::{Align, Block, Direction, Event, EventSource, InlineStyle, MAX_RUN_BYTES};
 use paperust_fonts::Style;
 use paperust_hyphen::Hyphenator;
 
@@ -27,13 +30,18 @@ use crate::parsed_text::{LayoutContext, MAX_WORDS_PER_BLOCK, ParsedText};
 /// `should_abort` is polled once per this many events, besides the polls of the line breaking.
 const EVENTS_PER_ABORT_CHECK: u32 = 1024;
 
+/// The most steps ever queued: an event makes at most four (`BlockStart` after a block with
+/// words: `Drain`, `Spacing`, `Close`, `Open`), and a full block puts `Drain` and `Continue`
+/// before the rest of a run.
+const MAX_STEPS: usize = 8;
+
 /// One piece of the work of an event.
 #[derive(Debug)]
 enum Step {
     /// Opens a block with this style: a fresh `ParsedText`.
     Open(Block),
-    /// Adds a word to the open block.
-    Word(Vec<u8>, Style),
+    /// Adds the words of the run to the open block, until the run ends or the block is full.
+    Words,
     /// Lays out every word of the open block, its last line too.
     Drain,
     /// Goes on with the open block in a fresh `ParsedText`: a paragraph longer than
@@ -157,7 +165,10 @@ fn font_style(style: InlineStyle) -> Style {
 ///   setting.
 /// - `Run`: its words join the open block (a paragraph opens for words outside any block). A
 ///   block that reaches [`MAX_WORDS_PER_BLOCK`] words is laid out at once and the paragraph goes
-///   on in a fresh piece, which indents its first line again.
+///   on in a fresh piece, which indents its first line again. `glue` is not followed yet: the
+///   run starts a new word.
+/// - `LineBreak`: lays out the words of the open block and goes on in a fresh piece, as a block
+///   that reaches [`MAX_WORDS_PER_BLOCK`] words does: no spacing, the first line indented.
 /// - `BlockEnd`: lays out the block and adds the paragraph spacing after a block with words.
 /// - `PageBreak`: lays out the words so far and ends the page.
 /// - `Image` and `Anchor`: ignored so far; no format that emits them is paginated here yet.
@@ -173,8 +184,13 @@ pub struct Paginator {
     open: Option<Block>,
     /// The words of the open block not on a page yet.
     block: Option<ParsedText>,
+    /// The text of the last run, its words from `cursor` on not in the block yet, and its style.
+    run: Vec<u8>,
+    cursor: usize,
+    run_style: Style,
     steps: VecDeque<Step>,
     finished: bool,
+    error: Option<io::Error>,
 }
 
 impl Paginator {
@@ -186,14 +202,23 @@ impl Paginator {
             sheet: Sheet::default(),
             open: None,
             block: None,
-            steps: VecDeque::new(),
+            run: Vec::new(),
+            cursor: 0,
+            run_style: Style::Regular,
+            steps: VecDeque::with_capacity(MAX_STEPS),
             finished: false,
+            error: None,
         }
     }
 
     /// True once the last page is emitted.
     pub fn is_finished(&self) -> bool {
         self.finished
+    }
+
+    /// The error of the source that stopped the last [`Paginator::paginate`] call, if one did.
+    pub fn last_error(&self) -> Option<&io::Error> {
+        self.error.as_ref()
     }
 
     /// Pulls events from `source` and lays them out until `max_pages` pages (0 means no limit)
@@ -211,6 +236,7 @@ impl Paginator {
         max_pages: u32,
         should_abort: &mut dyn FnMut() -> bool,
     ) -> bool {
+        self.error = None;
         let ok = self.pull(source, measure, on_page, max_pages, should_abort);
         source.pause();
         ok
@@ -246,7 +272,10 @@ impl Paginator {
                 return false;
             }
             match source.next_event() {
-                Err(_) => return false,
+                Err(error) => {
+                    self.error = Some(error);
+                    return false;
+                }
                 Ok(None) => self.steps.extend([Step::Drain, Step::Finish]),
                 Ok(Some(located)) => self.take(located.event),
             }
@@ -271,13 +300,23 @@ impl Paginator {
                 self.end_block();
                 self.steps.push_back(Step::Open(block));
             }
-            Event::Run { text, style } => {
+            // `glue` is not followed yet: words of mixed style are two words, as HTML lays
+            // them out today.
+            Event::Run { text, style, glue: _ } => {
+                debug_assert!(text.len() <= MAX_RUN_BYTES, "a run of {} bytes", text.len());
                 if self.open.is_none() {
                     self.steps.push_back(Step::Open(Block::PARAGRAPH));
                 }
-                let style = font_style(style);
-                let words = text.split(|byte| *byte == b' ').filter(|word| !word.is_empty());
-                self.steps.extend(words.map(|word| Step::Word(word.to_vec(), style)));
+                self.run.clear();
+                self.run.extend_from_slice(text);
+                self.cursor = 0;
+                self.run_style = font_style(style);
+                self.steps.push_back(Step::Words);
+            }
+            Event::LineBreak => {
+                if self.open.is_some() {
+                    self.steps.extend([Step::Drain, Step::Continue]);
+                }
             }
             Event::PageBreak => self.steps.extend([Step::Drain, Step::PageBreak]),
             Event::BlockEnd => self.end_block(),
@@ -316,21 +355,28 @@ impl Paginator {
         should_abort: &mut dyn FnMut() -> bool,
     ) -> Outcome {
         while let Some(step) = self.steps.pop_front() {
+            debug_assert!(self.steps.len() < MAX_STEPS, "{} steps queued", self.steps.len() + 1);
             match step {
                 Step::Open(block) => {
                     self.block = Some(self.new_block(block));
                     self.open = Some(block);
                 }
-                Step::Word(word, style) => {
+                Step::Words => {
                     let open = *self.open.get_or_insert(Block::PARAGRAPH);
                     if self.block.is_none() {
                         self.block = Some(self.new_block(open));
                     }
-                    if let Some(block) = self.block.as_mut() {
-                        block.add_word(word, style);
+                    let Some(block) = self.block.as_mut() else { continue };
+                    while let Some((start, end)) = next_word(&self.run, self.cursor) {
+                        block.add_word(self.run[start..end].to_vec(), self.run_style);
+                        self.cursor = end;
                         if block.len() >= MAX_WORDS_PER_BLOCK {
+                            if next_word(&self.run, end).is_some() {
+                                self.steps.push_front(Step::Words);
+                            }
                             self.steps.push_front(Step::Continue);
                             self.steps.push_front(Step::Drain);
+                            break;
                         }
                     }
                 }
@@ -381,6 +427,13 @@ impl Paginator {
     }
 }
 
+/// The bounds of the next word of `run` at or after `from`: words are separated by spaces.
+fn next_word(run: &[u8], from: usize) -> Option<(usize, usize)> {
+    let start = from + run.get(from..)?.iter().position(|byte| *byte != b' ')?;
+    let end = run[start..].iter().position(|byte| *byte == b' ').map_or(run.len(), |len| start + len);
+    Some((start, end))
+}
+
 /// A [`ContentParser`] made of an event source and the [`Paginator`].
 pub struct Paginated<S> {
     source: S,
@@ -390,6 +443,11 @@ pub struct Paginated<S> {
 impl<S: EventSource> Paginated<S> {
     pub fn new(source: S, config: RenderConfig) -> Self {
         Self { source, paginator: Paginator::new(config) }
+    }
+
+    /// The error of the source that stopped the last batch, if one did.
+    pub fn last_error(&self) -> Option<&io::Error> {
+        self.paginator.last_error()
     }
 }
 

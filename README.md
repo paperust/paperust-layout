@@ -30,9 +30,10 @@ keep the pages of a book on the SD card (its own page cache).
   and lays them out: a `ParsedText` per block (alignment from the event or the reader's setting,
   inline styles to font styles, the language's hyphenation patterns when
   `RenderConfig::hyphenation` is on, right-to-left from a `Direction` event on), the paragraph
-  spacing after a block with words, page breaks, and a page limit per batch after which it
-  continues exactly where it stopped. The work of an event is a short queue of steps, so it
-  never keeps borrowed event text and the batch size does not change the pages.
+  spacing after a block with words, line breaks, page breaks, and a page limit per batch after
+  which it continues exactly where it stopped. The work of an event is a short queue of steps,
+  so it never keeps borrowed event text and the batch size does not change the pages. A failing
+  source stops the batch, and `last_error` keeps its error until the next one.
   `Paginated` pairs a source with it as a `ContentParser`. Plain text goes through it; the other
   formats move onto it one by one (`docs/DOC_IR.md` of the paperust repository). Plain text
   itself, with its encodings, is read by `TextSource` of paperust-formats.
@@ -48,8 +49,9 @@ keep the pages of a book on the SD card (its own page cache).
 
 - A block longer than `MAX_WORDS_PER_BLOCK` (512) words is laid out in windows of that size, so
   working memory stays bounded for a "paragraph" of any length.
-- The `Paginator` holds the page being filled, one block of at most `MAX_WORDS_PER_BLOCK` words
-  and the steps of one event; the text of an event is copied word by word into the block.
+- The `Paginator` holds the page being filled, one block of at most `MAX_WORDS_PER_BLOCK` words,
+  one copy of a run (at most `MAX_RUN_BYTES` of paperust-doc, 256 bytes; debug builds assert it)
+  with the place of its next word, and a queue of at most 8 steps.
 - `MAX_SECTIONS` (1000) chapters are kept per book and `MAX_SECTION_TITLE_BYTES` (120) bytes per
   title; `Section::push_title_word` enforces the second, the format parsers the first.
 - No `unsafe` code (`unsafe_code = "forbid"` in `[workspace.lints.rust]`), and no `unwrap`,
@@ -142,7 +144,7 @@ books are parsed. The unit tests in `src/` cover the cache key, the shaped measu
 breaking.
 `tests/paginator.rs` lays out scripted event sources with a monospace measure: batch sizes,
 every word placed once and inside the line, styles, alignment, page breaks, blocks left open,
-direction, language, failing and aborting sources, pauses and long paragraphs.
+direction, language, failing and aborting sources, pauses, line breaks and long paragraphs.
 
 ## Paperust dependencies
 
