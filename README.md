@@ -112,7 +112,9 @@ fn main() {
 
 A book is paginated through a `ContentParser`, for example `Paginated::new(source, config)` over
 an `EventSource` of paperust-doc: call `parse_pages(&measure, &mut on_page, 5, &mut should_abort)`
-while `has_more_content()` is true. The pages do not depend on the batch size.
+while `has_more_content()` is true. The pages do not depend on the batch size. The paginator
+polls `should_abort` during the line breaking, once per 1024 events and once per 20 soft breaks
+(lines of the source).
 
 ## Building and testing
 
@@ -151,7 +153,7 @@ books are parsed. The unit tests in `src/` cover the cache key, the shaped measu
 breaking.
 `tests/paginator.rs` lays out scripted event sources with a monospace measure: batch sizes,
 every word placed once and inside the line, styles, alignment, page breaks, blocks left open,
-direction, language, failing and aborting sources, pauses, line breaks, long paragraphs by both
+direction, language, failing and aborting sources, abort polls per soft break, pauses, line breaks, long paragraphs by both
 rules of `LongBlocks`, and chapters.
 
 ## Paperust dependencies

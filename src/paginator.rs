@@ -34,6 +34,11 @@ use crate::parsed_text::{LayoutContext, MAX_WORDS_PER_BLOCK, ParsedText};
 /// `should_abort` is polled once per this many events, besides the polls of the line breaking.
 const EVENTS_PER_ABORT_CHECK: u32 = 1024;
 
+/// `should_abort` is also polled once per this many soft breaks, the lines of the source, as the
+/// Markdown filler before the paginator polled per lines: a line can be long, or a source can
+/// drop its words and make no other event.
+const SOFT_BREAKS_PER_ABORT_CHECK: u32 = 20;
+
 /// The most steps ever queued: an event makes at most four (`BlockStart` after a block with
 /// words: `Drain`, `Spacing`, `Close`, `Open`), and a full block puts `Drain` and `Continue`
 /// before the rest of a run.
@@ -321,7 +326,7 @@ impl Paginator {
             line_height: self.config.line_height(measure.line_height()),
             viewport_height: i32::from(self.config.viewport_height),
         };
-        let mut events = 0u32;
+        let (mut events, mut soft_breaks) = (0u32, 0u32);
         let ok = loop {
             match self.run_steps(&mut batch, measure, should_abort) {
                 Outcome::Idle => {}
@@ -332,7 +337,11 @@ impl Paginator {
                 break true;
             }
             events += 1;
-            if events.is_multiple_of(EVENTS_PER_ABORT_CHECK) && should_abort() {
+            let lines_due = soft_breaks == SOFT_BREAKS_PER_ABORT_CHECK;
+            if lines_due {
+                soft_breaks = 0;
+            }
+            if (lines_due || events.is_multiple_of(EVENTS_PER_ABORT_CHECK)) && should_abort() {
                 break false;
             }
             match source.next_event() {
@@ -341,7 +350,10 @@ impl Paginator {
                     break false;
                 }
                 Ok(None) => self.steps.extend([Step::Drain, Step::Finish]),
-                Ok(Some(located)) => self.take(located.event),
+                Ok(Some(located)) => {
+                    soft_breaks += u32::from(matches!(located.event, Event::SoftBreak));
+                    self.take(located.event);
+                }
             }
         };
         self.pages = batch.total;

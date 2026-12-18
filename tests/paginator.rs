@@ -501,3 +501,25 @@ fn the_number_of_chapters_is_capped() {
     assert_eq!(sections.len(), MAX_SECTIONS);
     assert_eq!(sections.last().map(|section| section.title.as_str()), Some("c999"));
 }
+
+#[test]
+fn an_abort_is_polled_every_twenty_soft_breaks_even_without_other_events() {
+    // A source that drops the words of many lines: soft breaks and nothing else.
+    let events = vec![Owned::SoftBreak; 10_000];
+    let mut parser = Paginated::new(Script::new(events), config());
+    let mut polls = 0u32;
+    assert!(!parser.parse_pages(&Monospace, &mut |_| {}, 0, &mut || {
+        polls += 1;
+        true
+    }));
+    assert_eq!(polls, 1);
+    assert_eq!(parser.progress(), (20, 10_000), "stopped after twenty lines");
+
+    let mut parser = Paginated::new(Script::new(vec![Owned::SoftBreak; 10_000]), config());
+    let mut polls = 0u32;
+    assert!(parser.parse_pages(&Monospace, &mut |_| {}, 0, &mut || {
+        polls += 1;
+        false
+    }));
+    assert!(polls >= 10_000 / 20, "{polls} polls");
+}
