@@ -53,18 +53,9 @@ pub struct Page {
     /// A page without words or pictures (an empty last page of an HTML part) starts at the
     /// event that ended it. The starts of the pages of a book never go back. They are positions
     /// of words, which do not depend on the fonts or the settings, so the page that holds a word
-    /// is found in any layout as the last page that starts at or before its position.
+    /// is found in any layout as the last page that starts at or before its position (the last
+    /// of pages with equal starts).
     pub start: SourcePos,
-}
-
-/// Where something of the source is in the pages: the page, and the position of the first word
-/// or picture there that belongs to it (a chapter, an anchor, a file of the book). The page
-/// holds for this layout only; the position holds for any, as the last page that starts at or
-/// before it ([`Page::start`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Placed {
-    pub page: u32,
-    pub pos: SourcePos,
 }
 
 impl Page {

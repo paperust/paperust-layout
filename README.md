@@ -28,9 +28,10 @@ own page cache).
   BMP), `TextLine`. A page has its `start`: the position in the source (`SourcePos` of
   paperust-doc) of its first word or picture. Every word has the position of its run plus its
   offset in the run's text, never before the word before it (a CJK character split out of a word
-  its own, the pieces of a hyphenated or split word the word's), so it does not depend on the
-  settings; the starts of the pages never go back. The page that holds a position in any layout
-  is the last one that starts at or before it: a place saved as the start of a page is found again
+  its own, the pieces of a hyphenated or split word the word's; a picture is never before the
+  word before it either), so it does not depend on the settings; the starts of the pages never
+  go back. The page that holds a position in any layout is the last one that starts at or before
+  it (the last of pages with equal starts): a place saved as the start of a page is found again
   after the font, the margins or the screen change.
 - `Paginator`: the one page filler of the document events of
   [paperust-doc](https://github.com/paperust/paperust-doc). It pulls events from an `EventSource`
@@ -39,8 +40,7 @@ own page cache).
   `LayoutSettings::hyphenation` is on, right-to-left from a `Direction` event on), the paragraph
   spacing after a block with words, line breaks, empty lines, page breaks, chapters (`sections`: a
   `Chapter` event gets the page of its block's first line, a `ChapterStart` the page it starts
-  on, named by the words between `TitleStart` and `TitleEnd`, each with the position of its first
-  word or picture, given out once that is placed), pictures (placed as the C++
+  on, named by the words between `TitleStart` and `TitleEnd`), pictures (placed as the C++
   firmware places them in EPUB chapters, their file named by `with_image_names` from the handle
   the image sink of the source gave them), and a page limit per batch after which it continues
   exactly where it stopped. The work of an event is a short queue of steps, so it never
@@ -56,16 +56,15 @@ own page cache).
   between the side insets, the bottom, as `SpaceBelow` sets it, before the paragraph spacing), a
   `BlockStart` before any word restyles the open block, a picture ends the lines before it, each
   file of the book (the `spine` of the positions) is a part that ends with a page of its own,
-  `Anchor` events bound to the page and the position of the first line or picture after them
-  (`anchor(spine, id)` and `part_start(spine)` give a `Placed`, `parts_done`), and a block whose
-  line breaking
+  `Anchor` events bound to the page of the first line or picture after them
+  (`anchor_page(spine, id)`, `part_start(spine)`, `parts_done`), and a block whose line breaking
   passes the page limit is broken to its end, its extra lines waiting for the next batch, so the
   batch size does not change the pages here either. `Paginated` pairs a source with it as a
   `ContentParser`. Every format goes through it; the formats themselves are read by the
   `TextSource`, `MarkdownSource`, `Fb2Source` and `HtmlSource` of paperust-formats.
 - `ContentParser`: the trait of a book parser, resumable in batches: `parse_pages` with a page
   limit and a `should_abort` callback, `has_more_content`, `progress` and `sections`
-  (`Section`: the first page, the position and the title of a chapter).
+  (`Section`: the first page and title of a chapter).
 - `LayoutSettings`: the reader's settings the paginator lays out by (line compression, indent,
   paragraph spacing, alignment, hyphenation, viewport); the font is the measure of each batch.
   `LAYOUT_VERSION` changes whenever the crate lays the same words out differently or gives the
@@ -84,10 +83,10 @@ own page cache).
   word (freed between batches once its words are in the block), a queue of at most 8 steps held
   in place, and the chapters found (`MAX_SECTIONS`). With `with_html_blocks` it holds also the
   lines past the page limit of one block (its mark plus one text piece of at most one window of
-  `MAX_WORDS_PER_BLOCK` words), the first page and position of each file of the book, the anchors
-  bound so far (a 64-bit hash of each id with its page and position; the source sends only the
-  ids something refers to) and at most 32 anchors waiting for their page. A word in the block
-  keeps its position in 6 bytes of padding it had anyway: the block takes no more memory.
+  `MAX_WORDS_PER_BLOCK` words), the first page of each file of the book, the anchors bound so far
+  (a 64-bit hash of each id with its page; the source sends only the ids something refers to)
+  and at most 32 anchors waiting for their page. A word in the block keeps its position in 6
+  bytes of padding it had anyway: the block takes no more memory.
 - `MAX_SECTIONS` (1000) chapters are kept per book and `MAX_SECTION_TITLE_BYTES` (120) bytes per
   title; `Section::push_title_word` and the sources enforce the second, the `Paginator` and the
   format parsers the first.
@@ -193,8 +192,8 @@ tests in `src/` cover the shaped measure and line breaking.
 every word placed once and inside the line, styles, alignment, page breaks, blocks left open,
 direction, language, failing and aborting sources, abort polls per soft break, pauses, line breaks, long paragraphs by both
 rules of `LongBlocks`, chapters, and the positions: every page starts at its first word or
-picture, the starts never go back, and a page found by its start in another layout holds the
-word.
+picture, the starts never go back (also after expanded text, CJK characters and pictures), and
+a page found by its start in another layout holds the word.
 
 ## Paperust dependencies
 

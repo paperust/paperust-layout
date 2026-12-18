@@ -8,7 +8,7 @@ use paperust_doc::{
 };
 use paperust_fonts::Style;
 use paperust_layout::{
-    BlockStyle, ContentParser, LayoutSettings, LongBlocks, MAX_SECTIONS, Page, PageElement, Paginated, Placed, Section,
+    BlockStyle, ContentParser, LayoutSettings, LongBlocks, MAX_SECTIONS, Page, PageElement, Paginated, Section,
     TextMeasure,
 };
 
@@ -117,18 +117,6 @@ fn positions(events: &[Owned]) -> (Vec<Content>, Vec<SourcePos>) {
         byte += event_len(event);
     }
     (content, at)
-}
-
-/// The position of the first word of a script that is `word`.
-fn pos_of(events: &[Owned], word: &str) -> SourcePos {
-    positions(events)
-        .0
-        .into_iter()
-        .find_map(|content| match content {
-            Content::Word(text, pos) if text == word => Some(pos),
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("no word {word}"))
 }
 
 /// Checks that every page with words or pictures starts at the position of its first one (a
@@ -359,21 +347,14 @@ fn pages_start_at_their_first_word_and_never_go_back() {
     }
 }
 
-#[test]
-fn a_word_never_goes_before_the_word_before() {
-    // Runs whose text is longer than their place in the file (as a source may expand an
-    // entity): the words of the next run would come before their last words.
-    let mut script = Script::new(vec![
-        Owned::BlockStart(Block::PARAGRAPH),
-        Owned::Run("aaaa bbbb cccc dddd".into(), InlineStyle::REGULAR),
-        Owned::Run("eeee".into(), InlineStyle::REGULAR),
-        Owned::BlockEnd,
-    ]);
-    // A word per page.
-    let mut paginator =
-        paperust_layout::Paginator::new(LayoutSettings { viewport_width: 40, viewport_height: 20, ..config() });
+/// The starts of the pages of `events` laid out `width` pixels wide, a line per page, with every
+/// event at the byte of its index: runs whose text is longer than their place in the file, as a
+/// source may expand an entity.
+fn squeezed_starts(events: Vec<Owned>, width: u16) -> Vec<u32> {
+    let mut script = Script::new(events);
+    let settings = LayoutSettings { viewport_width: width, viewport_height: 20, ..config() };
+    let mut paginator = paperust_layout::Paginator::new(settings);
     let mut pages = Vec::new();
-    // Every event at the byte of its index.
     struct Squeezed<'a>(&'a mut Script);
     impl EventSource for Squeezed<'_> {
         fn next_event(&mut self) -> io::Result<Option<Located<'_>>> {
@@ -394,9 +375,31 @@ fn a_word_never_goes_before_the_word_before() {
             &mut || false
         ));
     }
-    let starts: Vec<u32> = pages.iter().map(|page| page.start.byte).collect();
+    pages.iter().map(|page| page.start.byte).collect()
+}
+
+#[test]
+fn a_word_never_goes_before_the_word_before() {
+    let events = vec![
+        Owned::BlockStart(Block::PARAGRAPH),
+        Owned::Run("aaaa bbbb cccc dddd".into(), InlineStyle::REGULAR),
+        Owned::Run("eeee".into(), InlineStyle::REGULAR),
+        Owned::BlockEnd,
+    ];
     // "aaaa" at 1, "bbbb" at 6, "cccc" at 11, "dddd" at 16, and "eeee" (at 2) not before 16.
-    assert_eq!(starts, [1, 6, 11, 16, 16]);
+    assert_eq!(squeezed_starts(events, 40), [1, 6, 11, 16, 16]);
+
+    // Nor after the last character split out of a CJK word, nor a picture after it: "aa" at 1,
+    // the characters of "中文" at 4 and 7 on one line, then "bb" (at 2) and the picture (at 4)
+    // not before 7.
+    let events = vec![
+        Owned::BlockStart(Block::PARAGRAPH),
+        Owned::Run("aa 中文".into(), InlineStyle::REGULAR),
+        Owned::Run("bb".into(), InlineStyle::REGULAR),
+        Owned::BlockEnd,
+        picture(1, 8, 8),
+    ];
+    assert_eq!(squeezed_starts(events, 24), [1, 4, 7, 7]);
 }
 
 #[test]
@@ -718,13 +721,8 @@ fn chapters_get_the_page_of_the_first_line_of_their_block() {
     let page_of = |text: &str| {
         pages.iter().position(|page| page.lines().any(|(line, ..)| line.words[0].text.starts_with(text.as_bytes())))
     };
-    // At the position of the first word of the block.
-    let expected =
-        [("One", page_of("One"), "One"), ("Two and more", page_of("Two"), "Two")].map(|(title, page, word)| Section {
-            page: page.unwrap() as u32,
-            pos: pos_of(&events, word),
-            title: title.into(),
-        });
+    let expected = [("One", page_of("One")), ("Two and more", page_of("Two"))]
+        .map(|(title, page)| Section { page: page.unwrap() as u32, title: title.into() });
     assert_eq!(sections, expected);
     assert!(expected[0].page > 0 && expected[1].page > expected[0].page);
     for batch in [1, 2] {
@@ -1030,19 +1028,14 @@ fn chapters_start_where_they_are_announced_and_titles_name_them() {
         pages.iter().position(|page| page.lines().any(|(line, ..)| line.words[0].text.starts_with(text.as_bytes())))
     };
     let part = page_of("Part").unwrap() as u32;
-    // At their first words; the last, with nothing after it, at the end.
-    let end = *positions(&events).1.last().unwrap();
     assert_eq!(
         sections,
         [
-            Section { page: 0, pos: pos_of(&events, "lorem"), title: String::new() },
-            Section { page: part, pos: pos_of(&events, "Part"), title: "Part one".into() },
-            Section { page: pages.len() as u32, pos: end, title: String::new() },
+            Section { page: 0, title: String::new() },
+            Section { page: part, title: "Part one".into() },
+            Section { page: pages.len() as u32, title: String::new() },
         ]
     );
-    for batch in [1, 2] {
-        assert_eq!(paginate_long(events.clone(), LongBlocks::MovingMark, config(), batch).1, sections);
-    }
     // A chapter without a title takes the next title; a title before any chapter names none.
     let mut untitled = vec![Owned::TitleStart];
     untitled.extend(heading("Book"));
@@ -1052,8 +1045,8 @@ fn chapters_start_where_they_are_announced_and_titles_name_them() {
     untitled.extend(heading("Late"));
     untitled.push(Owned::TitleEnd);
     assert_eq!(
-        paginate_long(untitled.clone(), LongBlocks::MovingMark, config(), 0).1,
-        [Section { page: 0, pos: pos_of(&untitled, "text"), title: "Late".into() }]
+        paginate_long(untitled, LongBlocks::MovingMark, config(), 0).1,
+        [Section { page: 0, title: "Late".into() }]
     );
     // A batch that ends at the page break already lists the chapter after it.
     let mut parser = Paginated::new(Script::new(events), config()).with_long_blocks(LongBlocks::MovingMark);
@@ -1158,25 +1151,17 @@ fn html_parts_bind_their_anchors_and_end_on_a_page_of_their_own() {
             ["0: first", "--", "--", "0: second", "40: word word word word"],
             "batch {batch}"
         );
-        // At the page and the position of the word after them; one with nothing after it in
-        // its file at the page break that ends the file.
-        let (_, at) = positions(&events);
-        let end = at[at.iter().rposition(|pos| pos.spine == 1).unwrap()];
-        let (second, word) = (pos_of(&events, "second"), pos_of(&events, "word"));
         assert_eq!(
-            [paginator.anchor(0, "top"), paginator.anchor(1, "end"), paginator.anchor(3, "top")],
-            [
-                Some(Placed { page: 0, pos: pos_of(&events, "first") }),
-                Some(Placed { page: 1, pos: end }),
-                Some(Placed { page: 2, pos: word })
-            ]
+            [paginator.anchor_page(0, "top"), paginator.anchor_page(1, "end"), paginator.anchor_page(3, "top")],
+            [Some(0), Some(1), Some(2)]
         );
-        // A file skipped starts where the next one does; a file without words where it ends.
+        // A file skipped starts where the next one does.
         let starts: Vec<_> = (0..5).map(|spine| paginator.part_start(spine)).collect();
-        let placed = |page, pos| Some(Placed { page, pos });
-        assert_eq!(starts, [placed(0, SourcePos::START), placed(1, end), placed(2, second), placed(2, second), None]);
+        assert_eq!(starts, [Some(0), Some(1), Some(2), Some(2), None]);
+        // An empty page that ends a file starts at the page break that ends it.
+        let (_, at) = positions(&events);
+        assert_eq!(pages[1].start, at[at.iter().rposition(|pos| pos.spine == 1).unwrap()]);
         assert_starts(&events, &pages);
-        assert_eq!(pages[1].start, end);
         assert_eq!(paginator.parts_done(), 4);
         assert_eq!(paginator.page_count() as usize, pages.len());
     }
