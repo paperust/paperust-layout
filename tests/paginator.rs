@@ -8,7 +8,7 @@ use paperust_doc::{
 };
 use paperust_fonts::Style;
 use paperust_layout::{
-    BlockStyle, ContentParser, LongBlocks, MAX_SECTIONS, Page, PageElement, Paginated, RenderConfig, Section,
+    BlockStyle, ContentParser, LayoutSettings, LongBlocks, MAX_SECTIONS, Page, PageElement, Paginated, Section,
     TextMeasure,
 };
 
@@ -122,15 +122,13 @@ impl EventSource for Script {
     }
 }
 
-fn config() -> RenderConfig {
-    RenderConfig {
-        font_id: 0,
+fn config() -> LayoutSettings {
+    LayoutSettings {
         line_compression: 1.0,
         indent_level: 0,
         spacing_level: 3,
         paragraph_alignment: BlockStyle::Justified,
         hyphenation: true,
-        show_images: false,
         viewport_width: 160,
         viewport_height: 100,
     }
@@ -156,7 +154,7 @@ fn paragraph(text: &str) -> Vec<Owned> {
 }
 
 /// Lays out a script in batches of `batch` pages.
-fn paginate(events: Vec<Owned>, config: RenderConfig, batch: u32) -> Vec<Page> {
+fn paginate(events: Vec<Owned>, config: LayoutSettings, batch: u32) -> Vec<Page> {
     let mut parser = Paginated::new(Script::new(events), config);
     let mut pages = Vec::new();
     while parser.has_more_content() {
@@ -256,7 +254,7 @@ fn styles_and_alignment_come_from_the_events() {
         Owned::Run("right".into(), InlineStyle::ITALIC),
         Owned::BlockEnd,
     ];
-    let pages = paginate(events, RenderConfig { paragraph_alignment: BlockStyle::Left, ..config() }, 0);
+    let pages = paginate(events, LayoutSettings { paragraph_alignment: BlockStyle::Left, ..config() }, 0);
     let lines: Vec<_> = pages[0].lines().map(|(line, _, y)| (line.style, y, line.words.clone())).collect();
     assert_eq!(lines[0].0, BlockStyle::Center);
     assert_eq!(lines[0].2[0].style, Style::BoldItalic);
@@ -317,7 +315,7 @@ fn the_language_hyphenates_only_with_hyphenation_on() {
     let with = |language: bool, hyphenation: bool| {
         let mut events = if language { vec![Owned::Language("en")] } else { Vec::new() };
         events.extend(paragraph(text));
-        lines(&paginate(events, RenderConfig { viewport_width: 104, hyphenation, ..config() }, 0))
+        lines(&paginate(events, LayoutSettings { viewport_width: 104, hyphenation, ..config() }, 0))
     };
     let hyphenated = with(true, true);
     assert!(hyphenated.iter().any(|line| line.contains("-")), "{hyphenated:?}");
@@ -378,7 +376,7 @@ fn the_source_is_paused_after_every_batch() {
 
 #[test]
 fn a_long_paragraph_is_laid_out_in_pieces_that_indent_again() {
-    let pages = paginate(paragraph(&"word ".repeat(1100)), RenderConfig { indent_level: 2, ..config() }, 0);
+    let pages = paginate(paragraph(&"word ".repeat(1100)), LayoutSettings { indent_level: 2, ..config() }, 0);
     let indented = pages
         .iter()
         .flat_map(Page::lines)
@@ -419,7 +417,12 @@ fn lined_paragraph(lines: usize) -> Vec<Owned> {
 }
 
 /// Lays out a script with a rule for long blocks, in batches of `batch` pages.
-fn paginate_long(events: Vec<Owned>, rule: LongBlocks, config: RenderConfig, batch: u32) -> (Vec<Page>, Vec<Section>) {
+fn paginate_long(
+    events: Vec<Owned>,
+    rule: LongBlocks,
+    config: LayoutSettings,
+    batch: u32,
+) -> (Vec<Page>, Vec<Section>) {
     let mut parser = Paginated::new(Script::new(events), config).with_long_blocks(rule);
     let mut pages = Vec::new();
     while parser.has_more_content() {
@@ -439,7 +442,7 @@ fn indented_lines(pages: &[Page]) -> usize {
 
 #[test]
 fn a_long_block_keeps_its_last_line_at_soft_breaks_and_is_not_cut() {
-    let config = RenderConfig { indent_level: 2, ..config() };
+    let config = LayoutSettings { indent_level: 2, ..config() };
     let (whole, _) = paginate_long(lined_paragraph(130), LongBlocks::KeepLastLine, config.clone(), 0);
     for batch in [1, 2, 5] {
         assert_eq!(paginate_long(lined_paragraph(130), LongBlocks::KeepLastLine, config.clone(), batch).0, whole);
@@ -596,7 +599,7 @@ fn word_runs(words: usize) -> Vec<Owned> {
 
 #[test]
 fn a_moving_mark_lays_out_complete_lines_as_the_words_come() {
-    let config = RenderConfig { indent_level: 2, ..config() };
+    let config = LayoutSettings { indent_level: 2, ..config() };
     let (whole, _) = paginate_long(word_runs(1300), LongBlocks::MovingMark, config.clone(), 0);
     for batch in [1, 2, 5] {
         assert_eq!(paginate_long(word_runs(1300), LongBlocks::MovingMark, config.clone(), batch).0, whole);
@@ -632,7 +635,7 @@ fn a_moving_mark_lays_out_complete_lines_as_the_words_come() {
 
 /// Lays out a script with a rule for long blocks in one batch; the pages and the polls for an
 /// abort, of which the line breaking makes a few per layout.
-fn polls_of(events: Vec<Owned>, rule: LongBlocks, config: RenderConfig) -> (Vec<Page>, u32) {
+fn polls_of(events: Vec<Owned>, rule: LongBlocks, config: LayoutSettings) -> (Vec<Page>, u32) {
     let mut parser = Paginated::new(Script::new(events), config).with_long_blocks(rule);
     let (mut pages, mut polls) = (Vec::new(), 0);
     assert!(parser.parse_pages(&Monospace, &mut |page| pages.push(page), 0, &mut || {
@@ -648,7 +651,7 @@ fn a_moving_mark_moves_past_a_last_line_of_a_window() {
     // as the last line. The mark then moves on by 512 words, so the block is not laid out again
     // at the next word (as a mark left at 512, or a soft break after every word, does), with the
     // same lines: the windows of the line breaking start at the same words.
-    let wide = RenderConfig { viewport_width: 20_000, viewport_height: 400, ..config() };
+    let wide = LayoutSettings { viewport_width: 20_000, viewport_height: 400, ..config() };
     let (pages, polls) = polls_of(word_runs(1300), LongBlocks::MovingMark, wide.clone());
     let lines: Vec<_> = pages.iter().flat_map(Page::lines).map(|(line, ..)| line.words.len()).collect();
     assert_eq!(lines, [512, 498, 290]);
@@ -677,7 +680,7 @@ fn an_empty_line_moves_the_next_line_down() {
         Owned::Run("three".into(), InlineStyle::REGULAR),
         Owned::BlockEnd,
     ];
-    let config = RenderConfig { indent_level: 2, viewport_height: 200, ..config() };
+    let config = LayoutSettings { indent_level: 2, viewport_height: 200, ..config() };
     let pages = paginate(events, config, 0);
     assert_eq!(lines(&pages), ["0: \u{2003}one", "60: \u{2003}two", "100: \u{2003}three", "--"]);
 }

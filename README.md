@@ -29,7 +29,7 @@ keep the pages of a book on the SD card (its own page cache).
   [paperust-doc](https://github.com/paperust/paperust-doc). It pulls events from an `EventSource`
   and lays them out: a `ParsedText` per block (alignment from the event or the reader's setting,
   inline styles to font styles, the language's hyphenation patterns when
-  `RenderConfig::hyphenation` is on, right-to-left from a `Direction` event on), the paragraph
+  `LayoutSettings::hyphenation` is on, right-to-left from a `Direction` event on), the paragraph
   spacing after a block with words, line breaks, empty lines, page breaks, chapters (`sections`: a
   `Chapter` event gets the page of its block's first line, a `ChapterStart` the page it starts
   on, named by the words between `TitleStart` and `TitleEnd`), pictures (placed as the C++
@@ -57,10 +57,11 @@ keep the pages of a book on the SD card (its own page cache).
 - `ContentParser`: the trait of a book parser, resumable in batches: `parse_pages` with a page
   limit and a `should_abort` callback, `has_more_content`, `progress` and `sections`
   (`Section`: the first page and title of a chapter).
-- `RenderConfig`: everything that determines pagination (font, line compression, indent,
-  paragraph spacing, alignment, hyphenation, images, viewport). `cache_key` hashes every field
-  and `LAYOUT_VERSION` in a fixed order; `LAYOUT_VERSION` changes whenever the crate lays the
-  same words out differently, so caches of an older layout are not reused.
+- `LayoutSettings`: the reader's settings the paginator lays out by (line compression, indent,
+  paragraph spacing, alignment, hyphenation, viewport); the font is the measure of each batch.
+  `LAYOUT_VERSION` changes whenever the crate lays the same words out differently, so that a
+  page cache keyed on it (the reader's `RenderConfig::cache_key` in paperust-app) does not reuse
+  pages of an older layout.
 
 ## Limits and security
 
