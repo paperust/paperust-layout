@@ -9,7 +9,7 @@
 //! add the spacing, ...). When the page limit stops a step, the step stays at the front of the
 //! queue and the next batch begins with it; the next event is pulled only when the queue is
 //! empty. The text of a run is copied once, into one buffer of at most `MAX_RUN_BYTES`, and its
-//! words go into the block from there. So the paginator never holds borrowed event text, and its
+//! words go into the block from there (a run of one word moves in as it is). So the paginator never holds borrowed event text, and its
 //! state between batches is the page being filled, the open block, the rest of one run and that
 //! queue.
 
@@ -239,6 +239,10 @@ impl Paginator {
         self.error = None;
         let ok = self.pull(source, measure, on_page, max_pages, should_abort);
         source.pause();
+        // A block whose lines are all placed waits only for its spacing and its end.
+        if let Some(block) = self.block.as_mut().filter(|block| block.is_empty()) {
+            block.shrink_to_fit();
+        }
         ok
     }
 
@@ -368,7 +372,13 @@ impl Paginator {
                     }
                     let Some(block) = self.block.as_mut() else { continue };
                     while let Some((start, end)) = next_word(&self.run, self.cursor) {
-                        block.add_word(self.run[start..end].to_vec(), self.run_style);
+                        // A run of one word, as plain text gives, moves into the block whole.
+                        let word = if (start, end) == (0, self.run.len()) {
+                            std::mem::take(&mut self.run)
+                        } else {
+                            self.run[start..end].to_vec()
+                        };
+                        block.add_word(word, self.run_style);
                         self.cursor = end;
                         if block.len() >= MAX_WORDS_PER_BLOCK {
                             if next_word(&self.run, end).is_some() {
