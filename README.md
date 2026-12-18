@@ -63,7 +63,8 @@ keep the pages of a book on the SD card (its own page cache).
   which the source bounds: Markdown reads lines of at most 64 KiB; with `MovingMark`, that many
   plus the words of one laid-out line), one picture waiting for its page, one copy of a run (at most
   `MAX_RUN_BYTES` of paperust-doc, 256 bytes; debug builds assert it) with the place of its next
-  word, a queue of at most 8 steps, and the chapters found (`MAX_SECTIONS`).
+  word (freed between batches once its words are in the block), a queue of at most 8 steps held
+  in place, and the chapters found (`MAX_SECTIONS`).
 - `MAX_SECTIONS` (1000) chapters are kept per book and `MAX_SECTION_TITLE_BYTES` (120) bytes per
   title; `Section::push_title_word` and the sources enforce the second, the `Paginator` and the
   format parsers the first.

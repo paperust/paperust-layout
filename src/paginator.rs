@@ -19,7 +19,6 @@
 //! [`Paginated::with_image_names`] names the file a page shows for a handle.
 
 use std::cell::Cell;
-use std::collections::VecDeque;
 use std::io;
 
 use paperust_doc::{Align, Block, Direction, Event, EventSource, Image, ImageHandle, InlineStyle, MAX_RUN_BYTES};
@@ -45,8 +44,11 @@ const SOFT_BREAKS_PER_ABORT_CHECK: u32 = 20;
 /// `Continue` before the rest of a run.
 const MAX_STEPS: usize = 8;
 
+/// The first [`Paginator::mark`]: a window's worth of words.
+const MARK: u32 = MAX_WORDS_PER_BLOCK as u32;
+
 /// One piece of the work of an event.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 enum Step {
     /// Opens a block with this style: a fresh `ParsedText`.
     Open(Block),
@@ -75,6 +77,61 @@ enum Step {
     PageBreak,
     /// Emits the last page and ends the document.
     Finish,
+}
+
+/// The steps queued, in a ring that needs no heap.
+struct Steps {
+    items: [Step; MAX_STEPS],
+    head: u8,
+    len: u8,
+}
+
+impl Steps {
+    const EMPTY: Self = Self { items: [Step::Finish; MAX_STEPS], head: 0, len: 0 };
+
+    fn index(&self, offset: u8) -> usize {
+        usize::from((self.head + offset) % MAX_STEPS as u8)
+    }
+
+    fn push_back(&mut self, step: Step) {
+        // A step more than the queue holds would overwrite the first; debug builds catch it.
+        debug_assert!(usize::from(self.len) < MAX_STEPS, "more than {MAX_STEPS} steps queued");
+        let index = self.index(self.len);
+        self.items[index] = step;
+        self.len = (self.len + 1).min(MAX_STEPS as u8);
+    }
+
+    fn push_front(&mut self, step: Step) {
+        debug_assert!(usize::from(self.len) < MAX_STEPS, "more than {MAX_STEPS} steps queued");
+        self.head = self.index(MAX_STEPS as u8 - 1) as u8;
+        self.items[usize::from(self.head)] = step;
+        self.len = (self.len + 1).min(MAX_STEPS as u8);
+    }
+
+    fn extend<const N: usize>(&mut self, steps: [Step; N]) {
+        for step in steps {
+            self.push_back(step);
+        }
+    }
+
+    fn pop_front(&mut self) -> Option<Step> {
+        if self.len == 0 {
+            return None;
+        }
+        let step = self.items[usize::from(self.head)];
+        self.head = self.index(1) as u8;
+        self.len -= 1;
+        Some(step)
+    }
+
+    /// True if a queued step still needs the run.
+    fn need_run(&self) -> bool {
+        (0..self.len).any(|offset| matches!(self.items[self.index(offset)], Step::Words | Step::Marker))
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+    }
 }
 
 /// How a run of steps ended.
@@ -255,16 +312,18 @@ pub struct Paginator {
     block: Option<ParsedText>,
     /// The text of the last run, its words from `cursor` on not in the block yet, and its style.
     run: Vec<u8>,
-    cursor: usize,
+    cursor: u32,
     run_style: Style,
-    steps: VecDeque<Step>,
+    steps: Steps,
     finished: bool,
     error: Option<io::Error>,
     long_blocks: LongBlocks,
     /// The block size at which [`LongBlocks::MovingMark`] lays out the complete lines.
-    mark: usize,
-    /// The picture of the last [`Event::Image`], until it is placed.
-    picture: Option<Image>,
+    mark: u32,
+    /// The picture of the last [`Event::Image`], until it is placed ([`Step::Picture`]): its
+    /// handle and size, apart so that the size packs with the small fields.
+    picture: ImageHandle,
+    picture_size: (u16, u16),
     /// Names the file of a picture on the page.
     image_names: Option<Box<ImageNames>>,
     /// A chapter started ([`Event::ChapterStart`]) and waits to learn its page.
@@ -292,12 +351,13 @@ impl Paginator {
             run: Vec::new(),
             cursor: 0,
             run_style: Style::Regular,
-            steps: VecDeque::with_capacity(MAX_STEPS),
+            steps: Steps::EMPTY,
             finished: false,
             error: None,
             long_blocks: LongBlocks::Cut,
-            mark: MAX_WORDS_PER_BLOCK,
-            picture: None,
+            mark: MARK,
+            picture: ImageHandle(0),
+            picture_size: (0, 0),
             image_names: None,
             chapter_start: false,
             naming: false,
@@ -355,6 +415,10 @@ impl Paginator {
         self.error = None;
         let ok = self.pull(source, measure, on_page, max_pages, should_abort);
         source.pause();
+        // A run whose words are all in the block is not needed until the next.
+        if !self.steps.need_run() {
+            self.run = Vec::new();
+        }
         // A block whose lines are all placed waits only for its spacing and its end.
         if let Some(block) = self.block.as_mut().filter(|block| block.is_empty()) {
             block.shrink_to_fit();
@@ -499,7 +563,7 @@ impl Paginator {
             }
             Event::Image(image) => {
                 self.break_block();
-                self.picture = Some(image);
+                (self.picture, self.picture_size) = (image.handle, (image.width, image.height));
                 self.steps.push_back(Step::Picture);
             }
             Event::PageBreak => self.steps.extend([Step::Drain, Step::PageBreak]),
@@ -568,13 +632,12 @@ impl Paginator {
         should_abort: &mut dyn FnMut() -> bool,
     ) -> Outcome {
         while let Some(step) = self.steps.pop_front() {
-            debug_assert!(self.steps.len() < MAX_STEPS, "{} steps queued", self.steps.len() + 1);
             match step {
                 Step::Open(block) => {
                     self.block = Some(self.new_block(block));
                     self.open = Some(block);
                     (self.block_page, self.chapter) = (None, None);
-                    self.mark = MAX_WORDS_PER_BLOCK;
+                    self.mark = MARK;
                 }
                 Step::Words => {
                     let open = *self.open.get_or_insert(Block::PARAGRAPH);
@@ -582,7 +645,7 @@ impl Paginator {
                         self.block = Some(self.new_block(open));
                     }
                     let Some(block) = self.block.as_mut() else { continue };
-                    while let Some((start, end)) = next_word(&self.run, self.cursor) {
+                    while let Some((start, end)) = next_word(&self.run, self.cursor as usize) {
                         // A run of one word, as plain text gives, moves into the block whole.
                         let word = if (start, end) == (0, self.run.len()) {
                             std::mem::take(&mut self.run)
@@ -590,11 +653,12 @@ impl Paginator {
                             self.run[start..end].to_vec()
                         };
                         block.add_word(word, self.run_style);
-                        self.cursor = end;
+                        // A run is at most `MAX_RUN_BYTES` long.
+                        self.cursor = u32::try_from(end).unwrap_or(u32::MAX);
                         // `Cut` goes on in a fresh piece; `MovingMark` keeps the block.
                         let (layout, fresh_piece) = match self.long_blocks {
                             LongBlocks::Cut if block.len() >= MAX_WORDS_PER_BLOCK => (Step::Drain, true),
-                            LongBlocks::MovingMark if block.len() >= self.mark => (Step::Keep, false),
+                            LongBlocks::MovingMark if block.len() >= self.mark as usize => (Step::Keep, false),
                             _ => continue,
                         };
                         if next_word(&self.run, end).is_some() {
@@ -636,9 +700,9 @@ impl Paginator {
                             // window's worth of words more, or the last line alone is that long.
                             if self.long_blocks == LongBlocks::MovingMark && !whole {
                                 self.mark = if waiting >= MAX_WORDS_PER_BLOCK {
-                                    waiting + MAX_WORDS_PER_BLOCK
+                                    u32::try_from(waiting).map_or(u32::MAX, |waiting| waiting.saturating_add(MARK))
                                 } else {
-                                    MAX_WORDS_PER_BLOCK
+                                    MARK
                                 };
                             }
                         }
@@ -657,18 +721,18 @@ impl Paginator {
                 Step::Continue => {
                     if let Some(open) = self.open {
                         self.block = Some(self.new_block(open));
-                        self.mark = MAX_WORDS_PER_BLOCK;
+                        self.mark = MARK;
                     }
                 }
                 Step::Spacing => self.sheet.y += self.config.paragraph_spacing(batch.line_height),
                 Step::Gap => self.sheet.y += batch.line_height,
                 Step::Picture => {
-                    let Some(image) = self.picture else { continue };
+                    let (width, height) = self.picture_size;
+                    let image = Image { handle: self.picture, width, height };
                     if !self.place_picture(image, batch) {
                         self.steps.push_front(Step::Picture);
                         return Outcome::Full;
                     }
-                    self.picture = None;
                     // A tall picture ends its page; the text goes on on the next.
                     if i32::from(image.height) > batch.viewport_height / 2 && !batch.complete_page(&mut self.sheet) {
                         return Outcome::Full;
