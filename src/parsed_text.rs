@@ -8,6 +8,7 @@ use paperust_fonts::Style;
 use paperust_hyphen::Hyphenator;
 use paperust_text::{Codepoints, Scripts};
 
+use crate::config::Typesetting;
 use crate::measure::TextMeasure;
 use crate::page::{BlockStyle, LineWord, TextLine};
 
@@ -15,8 +16,7 @@ use crate::page::{BlockStyle, LineWord, TextLine};
 /// size, so the working memory stays bounded for pathological "paragraphs" such as source files.
 pub const MAX_WORDS_PER_BLOCK: usize = 512;
 
-/// Soft hyphen (U+00AD) in UTF-8. Inside the layout it also marks the first piece of a word
-/// split at a line end, so an interrupted layout can join the pieces again.
+/// Soft hyphen (U+00AD) in UTF-8: a break point the content marks inside a word.
 const SOFT_HYPHEN: &[u8] = b"\xC2\xAD";
 
 /// Punctuation that attaches to the previous word without a space.
@@ -86,15 +86,6 @@ fn strip_soft_hyphens(word: &[u8]) -> Vec<u8> {
     result
 }
 
-/// Replaces a trailing split marker with a visible hyphen.
-fn replace_trailing_soft_hyphen(mut word: Vec<u8>) -> Vec<u8> {
-    if word.ends_with(SOFT_HYPHEN) {
-        word.truncate(word.len() - 2);
-        word.push(b'-');
-    }
-    word
-}
-
 /// CJK ideographs, kana, hangul and fullwidth forms: a line may break between any two of them.
 fn is_cjk(cp: u32) -> bool {
     matches!(
@@ -119,11 +110,14 @@ struct Word {
     /// a line end, or because it is wider than the line, keep the position of the word.
     spine: u16,
     byte: u32,
+    /// The first piece of a word split at a line end, shown with a hyphen after it; the rest of
+    /// the word is the next word, so an interrupted layout joins the two again.
+    hyphen_after: bool,
 }
 
 impl Word {
     fn new(text: Vec<u8>, style: Style, pos: SourcePos) -> Self {
-        Self { text, style, spine: pos.spine, byte: pos.byte }
+        Self { text, style, spine: pos.spine, byte: pos.byte, hyphen_after: false }
     }
 
     fn pos(&self) -> SourcePos {
@@ -132,7 +126,16 @@ impl Word {
 
     /// A piece of this word, at its position.
     fn piece(&self, text: Vec<u8>) -> Self {
-        Self { text, style: self.style, spine: self.spine, byte: self.byte }
+        Self::new(text, self.style, self.pos())
+    }
+
+    /// The text as it is drawn: with its hyphen, if it has one.
+    fn into_shown(self) -> Vec<u8> {
+        let mut text = self.text;
+        if self.hyphen_after {
+            text.push(b'-');
+        }
+        text
     }
 }
 
@@ -157,6 +160,7 @@ pub struct ParsedText {
     indent_applied: bool,
     hyphenation: bool,
     rtl: bool,
+    typesetting: Typesetting,
 }
 
 impl ParsedText {
@@ -169,7 +173,14 @@ impl ParsedText {
             indent_applied: false,
             hyphenation,
             rtl,
+            typesetting: Typesetting::CURRENT,
         }
+    }
+
+    /// Lays out by these rules ([`Typesetting::CURRENT`] unless set).
+    pub fn with_typesetting(mut self, typesetting: Typesetting) -> Self {
+        self.typesetting = typesetting;
+        self
     }
 
     pub fn set_style(&mut self, style: BlockStyle) {
@@ -242,13 +253,19 @@ impl ParsedText {
 
     /// Joins the pieces of words that an interrupted layout split at line ends.
     fn rejoin_interrupted_words(&mut self) {
+        // Version 2 marked the pieces with a soft hyphen at their end, and so took a word of the
+        // content that ends with one for a piece.
+        let marked = |word: &Word| !self.typesetting.hyphen_flag && word.text.ends_with(SOFT_HYPHEN);
         let mut index = 0;
         while index < self.words.len() {
-            if index + 1 < self.words.len() && self.words[index].text.ends_with(SOFT_HYPHEN) {
+            if index + 1 < self.words.len() && (self.words[index].hyphen_after || marked(&self.words[index])) {
                 let Some(next) = self.words.remove(index + 1) else { break };
-                let word = &mut self.words[index].text;
-                word.truncate(word.len() - 2);
-                word.extend_from_slice(&next.text);
+                let word = &mut self.words[index];
+                if !word.hyphen_after {
+                    word.text.truncate(word.text.len() - SOFT_HYPHEN.len());
+                }
+                word.hyphen_after = next.hyphen_after;
+                word.text.extend_from_slice(&next.text);
                 if index + 1 < self.pending_window_words {
                     self.pending_window_words -= 1;
                 }
@@ -327,7 +344,8 @@ impl ParsedText {
                 MAX_WORDS_PER_BLOCK.min(self.words.len())
             };
             let rest = self.words.split_off(window_size.min(self.words.len()));
-            let mut window = ParsedText::new(self.style, self.indent_level, self.hyphenation, self.rtl);
+            let mut window = ParsedText::new(self.style, self.indent_level, self.hyphenation, self.rtl)
+                .with_typesetting(self.typesetting);
             window.indent_applied = self.indent_applied;
             window.words = std::mem::replace(&mut self.words, rest);
 
@@ -457,16 +475,13 @@ impl ParsedText {
             },
         );
         let Some((info, prefix_width)) = fitting else { return false };
-        let mut prefix = word[..info.byte_offset].to_vec();
-        // Mark the piece instead of adding a visible hyphen, so an interrupted layout can join
-        // the pieces again.
-        if info.inserts_hyphen {
-            prefix.extend_from_slice(SOFT_HYPHEN);
-        }
+        let prefix = word[..info.byte_offset].to_vec();
         let suffix = word[info.byte_offset..].to_vec();
         let suffix_width = context.measure.text_width(&suffix, style);
         let suffix = self.words[index].piece(suffix);
+        // The hyphen is a flag, not text, so an interrupted layout can join the pieces again.
         self.words[index].text = prefix;
+        self.words[index].hyphen_after = info.inserts_hyphen;
         self.words.insert(index + 1, suffix);
         widths[index] = prefix_width as u16;
         widths.insert(index + 1, suffix_width as u16);
@@ -520,7 +535,8 @@ impl ParsedText {
             }
             for (index, word) in line.into_iter().enumerate() {
                 x = (x - i32::from(line_widths[index])).max(0);
-                words.push(LineWord { text: replace_trailing_soft_hyphen(word.text), x: x as u16, style: word.style });
+                let style = word.style;
+                words.push(LineWord { text: word.into_shown(), x: x as u16, style });
                 x -= gap_after(index);
             }
         } else {
@@ -531,8 +547,8 @@ impl ParsedText {
                 BlockStyle::Justified | BlockStyle::Left => 0,
             };
             for (index, word) in line.into_iter().enumerate() {
-                let text = replace_trailing_soft_hyphen(word.text);
-                words.push(LineWord { text, x: x.min(page_width) as u16, style: word.style });
+                let style = word.style;
+                words.push(LineWord { text: word.into_shown(), x: x.min(page_width) as u16, style });
                 x += i32::from(line_widths[index]) + gap_after(index);
             }
         }
@@ -893,6 +909,19 @@ mod tests {
         assert!(lines.is_empty());
         let lines = layout(&mut block, 110, &hyphenator, true);
         assert_eq!(texts(&lines), ["the hyphen-", "ation"]);
+    }
+
+    /// A soft hyphen at the end of a word of the content is a character of that word, not the
+    /// mark of a split: the word stays apart from the next.
+    #[test]
+    fn a_trailing_soft_hyphen_of_the_content_joins_no_words() {
+        let mut current = block(BlockStyle::Left, "aaa\u{AD} bbb");
+        let lines = layout(&mut current, 200, &Hyphenator::new(), true);
+        assert_eq!(texts(&lines), ["aaa bbb"]);
+        // Version 2 took it for the mark of a split word.
+        let mut old = block(BlockStyle::Left, "aaa\u{AD} bbb").with_typesetting(Typesetting::VERSION_2);
+        let lines = layout(&mut old, 200, &Hyphenator::new(), true);
+        assert_eq!(texts(&lines), ["aaabbb"]);
     }
 
     #[test]

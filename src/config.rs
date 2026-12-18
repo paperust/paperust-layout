@@ -19,6 +19,41 @@ pub struct LayoutSettings {
     pub hyphenation: bool,
     pub viewport_width: u16,
     pub viewport_height: u16,
+    /// The typesetting rules of this version, each of which can be turned off.
+    pub typesetting: Typesetting,
+}
+
+/// The typesetting rules that came with [`LAYOUT_VERSION`] 3, each of which can be turned off,
+/// so that a test shows which pages each one changes and why. With all of them off
+/// ([`Typesetting::VERSION_2`]) the pages are those of version 2; the reader lays out with all of
+/// them on ([`Typesetting::default`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Typesetting {
+    /// The first piece of a word split at a line end carries a flag that shows its hyphen, and
+    /// the layout joins the pieces again by it. Off, a soft hyphen (U+00AD) at the end of the
+    /// piece marks it, as in version 2, so that a word of the content that ends with a soft
+    /// hyphen is joined to the word after it.
+    pub hyphen_flag: bool,
+}
+
+impl Typesetting {
+    /// Every rule on: the pages of the current version.
+    pub const CURRENT: Self = Self { hyphen_flag: true };
+
+    /// Every rule off: the pages of version 2.
+    pub const VERSION_2: Self = Self { hyphen_flag: false };
+
+    /// The rules as bits, in a fixed order, for a cache key.
+    pub fn bits(&self) -> u32 {
+        let Self { hyphen_flag } = *self;
+        u32::from(hyphen_flag)
+    }
+}
+
+impl Default for Typesetting {
+    fn default() -> Self {
+        Self::CURRENT
+    }
 }
 
 /// Changes whenever this crate lays the same words out differently (other line breaks,
@@ -26,7 +61,8 @@ pub struct LayoutSettings {
 /// stores pages differently, so that a page cache keyed on it does not take pages laid out by an
 /// older version for current ones. Version 2 has the starts: they came with pages that did not
 /// change, and the page cache of the reader that stores them has a format version of its own.
-pub const LAYOUT_VERSION: u32 = 2;
+/// Version 3 has the rules of [`Typesetting`].
+pub const LAYOUT_VERSION: u32 = 3;
 
 impl LayoutSettings {
     /// Height of one text line in pixels for a font line height.

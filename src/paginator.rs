@@ -991,6 +991,7 @@ impl Paginator {
 
     fn new_block(&self, block: Block) -> ParsedText {
         ParsedText::new(self.block_style(block.align), self.settings.indent_level, self.settings.hyphenation, self.rtl)
+            .with_typesetting(self.settings.typesetting)
     }
 
     /// Runs the queued steps until the queue is empty or the batch has to stop.
