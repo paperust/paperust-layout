@@ -1,7 +1,9 @@
 //! Line breaking of one block of text.
 
 use std::collections::VecDeque;
+use std::ops::RangeInclusive;
 
+use paperust_doc::SourcePos;
 use paperust_fonts::Style;
 use paperust_hyphen::Hyphenator;
 use paperust_text::{Codepoints, Scripts};
@@ -112,8 +114,26 @@ fn push_codepoint(out: &mut Vec<u8>, cp: u32) {
 struct Word {
     text: Vec<u8>,
     style: Style,
-    /// Index of the `add_word` call the word came from.
-    source: u32,
+    /// The position of the word in the source ([`ParsedText::add_word`]), kept as its two
+    /// fields so that a word takes no more room than without it. The pieces of a word split at
+    /// a line end, or because it is wider than the line, keep the position of the word.
+    spine: u16,
+    byte: u32,
+}
+
+impl Word {
+    fn new(text: Vec<u8>, style: Style, pos: SourcePos) -> Self {
+        Self { text, style, spine: pos.spine, byte: pos.byte }
+    }
+
+    fn pos(&self) -> SourcePos {
+        SourcePos::new(self.spine, self.byte)
+    }
+
+    /// A piece of this word, at its position.
+    fn piece(&self, text: Vec<u8>) -> Self {
+        Self { text, style: self.style, spine: self.spine, byte: self.byte }
+    }
 }
 
 /// What the layout needs besides the words.
@@ -130,7 +150,6 @@ pub struct LayoutContext<'a> {
 #[derive(Debug, Clone)]
 pub struct ParsedText {
     words: VecDeque<Word>,
-    next_source: u32,
     /// Size of the window an interrupted windowed layout was working on.
     pending_window_words: usize,
     style: BlockStyle,
@@ -144,7 +163,6 @@ impl ParsedText {
     pub fn new(style: BlockStyle, indent_level: u8, hyphenation: bool, rtl: bool) -> Self {
         Self {
             words: VecDeque::new(),
-            next_source: 0,
             pending_window_words: 0,
             style,
             indent_level,
@@ -180,39 +198,43 @@ impl ParsedText {
         self.words.shrink_to_fit();
     }
 
-    /// Number of `add_word` calls so far.
-    pub fn source_word_count(&self) -> u32 {
-        self.next_source
-    }
-
-    /// Adds a word. CJK characters become one word each, because a line may break between them.
-    pub fn add_word(&mut self, word: Vec<u8>, style: Style) {
+    /// Adds a word that starts at `pos` in the source. CJK characters become one word each,
+    /// because a line may break between them, each at its own offset from `pos` (saturating).
+    pub fn add_word(&mut self, word: Vec<u8>, style: Style, pos: SourcePos) {
         if word.is_empty() {
             return;
         }
-        let source = self.next_source;
-        self.next_source += 1;
-
         if !Codepoints::new(&word).any(is_cjk) {
-            self.words.push_back(Word { text: word, style, source });
+            self.words.push_back(Word::new(word, style, pos));
             return;
         }
 
+        let at = |offset: usize| {
+            let offset = u32::try_from(offset).unwrap_or(u32::MAX);
+            SourcePos::new(pos.spine, pos.byte.saturating_add(offset))
+        };
         let mut run = Vec::new();
-        for cp in Codepoints::new(&word) {
+        let mut run_start = 0;
+        let mut codepoints = Codepoints::new(&word);
+        loop {
+            let offset = word.len() - codepoints.rest().len();
+            let Some(cp) = codepoints.next() else { break };
             if is_cjk(cp) {
                 if !run.is_empty() {
-                    self.words.push_back(Word { text: std::mem::take(&mut run), style, source });
+                    self.words.push_back(Word::new(std::mem::take(&mut run), style, at(run_start)));
                 }
                 let mut single = Vec::with_capacity(4);
                 push_codepoint(&mut single, cp);
-                self.words.push_back(Word { text: single, style, source });
+                self.words.push_back(Word::new(single, style, at(offset)));
             } else {
+                if run.is_empty() {
+                    run_start = offset;
+                }
                 push_codepoint(&mut run, cp);
             }
         }
         if !run.is_empty() {
-            self.words.push_back(Word { text: run, style, source });
+            self.words.push_back(Word::new(run, style, at(run_start)));
         }
     }
 
@@ -242,7 +264,7 @@ impl ParsedText {
     pub fn layout_and_extract_lines(
         &mut self,
         context: &LayoutContext,
-        process_line: &mut dyn FnMut(TextLine),
+        process_line: &mut dyn FnMut(TextLine, RangeInclusive<SourcePos>),
         include_last_line: bool,
         should_abort: &mut dyn FnMut() -> bool,
     ) -> bool {
@@ -288,7 +310,7 @@ impl ParsedText {
     fn layout_in_windows(
         &mut self,
         context: &LayoutContext,
-        process_line: &mut dyn FnMut(TextLine),
+        process_line: &mut dyn FnMut(TextLine, RangeInclusive<SourcePos>),
         include_last_line: bool,
         should_abort: &mut dyn FnMut() -> bool,
     ) -> bool {
@@ -411,9 +433,9 @@ impl ParsedText {
         if !self.hyphenation {
             return false;
         }
-        let (word, style, source) = {
+        let (word, style) = {
             let word = &self.words[index];
-            (word.text.clone(), word.style, word.source)
+            (word.text.clone(), word.style)
         };
         let breaks = context.hyphenator.break_offsets(&word, false);
         let fitting = rightmost_fit(
@@ -441,8 +463,9 @@ impl ParsedText {
         }
         let suffix = word[info.byte_offset..].to_vec();
         let suffix_width = context.measure.text_width(&suffix, style);
+        let suffix = self.words[index].piece(suffix);
         self.words[index].text = prefix;
-        self.words.insert(index + 1, Word { text: suffix, style, source });
+        self.words.insert(index + 1, suffix);
         widths[index] = prefix_width as u16;
         widths.insert(index + 1, suffix_width as u16);
         true
@@ -456,7 +479,7 @@ impl ParsedText {
         space_width: i32,
         widths: &[u16],
         breaks: &[usize],
-        process_line: &mut dyn FnMut(TextLine),
+        process_line: &mut dyn FnMut(TextLine, RangeInclusive<SourcePos>),
     ) {
         let line_break = breaks[break_index];
         let last_break = if break_index > 0 { breaks[break_index - 1] } else { 0 };
@@ -483,8 +506,7 @@ impl ParsedText {
         let style = if self.rtl && self.style == BlockStyle::Left { BlockStyle::Right } else { self.style };
 
         let line: Vec<Word> = self.words.drain(..word_count).collect();
-        let source_first = line[0].source;
-        let source_last = line[word_count - 1].source;
+        let span = line[0].pos()..=line[word_count - 1].pos();
         let attaches: Vec<bool> = line.iter().map(|word| is_attaching_punctuation(&word.text)).collect();
         let gap_after = |index: usize| if index + 1 < word_count && attaches[index + 1] { 0 } else { spacing };
 
@@ -513,7 +535,7 @@ impl ParsedText {
             }
         }
 
-        process_line(TextLine { words, style, source_first, source_last });
+        process_line(TextLine { words, style }, span);
     }
 
     /// Splits words wider than the page into pieces that fit: at their soft hyphens if they have
@@ -533,9 +555,9 @@ impl ParsedText {
                 return false;
             }
 
-            let (word, style, source) = {
+            let (word, style) = {
                 let word = &self.words[index];
-                (word.text.clone(), word.style, word.source)
+                (word.text.clone(), word.style)
             };
             if fits(&strip_soft_hyphens(&word), style) {
                 index += 1;
@@ -621,7 +643,8 @@ impl ParsedText {
                 self.words[index].text = first;
             }
             for (offset, text) in fragments.enumerate() {
-                self.words.insert(index + 1 + offset, Word { text, style, source });
+                let piece = self.words[index].piece(text);
+                self.words.insert(index + 1 + offset, piece);
             }
             index += count;
         }
@@ -663,16 +686,36 @@ mod tests {
     }
 
     fn layout(block: &mut ParsedText, width: u16, hyphenator: &Hyphenator, include_last: bool) -> Vec<TextLine> {
+        layout_with_spans(block, width, hyphenator, include_last).into_iter().map(|(line, _)| line).collect()
+    }
+
+    /// The lines with the positions of their first and last words.
+    fn layout_with_spans(
+        block: &mut ParsedText,
+        width: u16,
+        hyphenator: &Hyphenator,
+        include_last: bool,
+    ) -> Vec<(TextLine, RangeInclusive<SourcePos>)> {
         let context = LayoutContext { measure: &FixedMeasure, hyphenator, viewport_width: width };
         let mut lines = Vec::new();
-        assert!(block.layout_and_extract_lines(&context, &mut |line| lines.push(line), include_last, &mut || false));
+        assert!(block.layout_and_extract_lines(
+            &context,
+            &mut |line, span| lines.push((line, span)),
+            include_last,
+            &mut || false
+        ));
         lines
     }
 
+    /// A block of the words of `words`, each at its byte offset in spine 0.
     fn block(style: BlockStyle, words: &str) -> ParsedText {
         let mut block = ParsedText::new(style, 0, true, false);
-        for word in words.split_whitespace() {
-            block.add_word(word.as_bytes().to_vec(), Style::Regular);
+        let mut offset = 0;
+        for word in words.split(' ') {
+            if !word.is_empty() {
+                block.add_word(word.as_bytes().to_vec(), Style::Regular, SourcePos::new(0, offset as u32));
+            }
+            offset += word.len() + 1;
         }
         block
     }
@@ -782,13 +825,16 @@ mod tests {
             for word in words {
                 for width in [60, 97, 150, 233] {
                     let mut block = ParsedText::new(BlockStyle::Left, 0, true, false);
-                    block.add_word(word.to_vec(), Style::Regular);
+                    block.add_word(word.to_vec(), Style::Regular, SourcePos::START);
                     let context = LayoutContext { measure: &measure, hyphenator: &hyphenator, viewport_width: width };
                     measure.0.set(0);
                     let mut lines = Vec::new();
-                    assert!(
-                        block.layout_and_extract_lines(&context, &mut |line| lines.push(line), true, &mut || false)
-                    );
+                    assert!(block.layout_and_extract_lines(
+                        &context,
+                        &mut |line, _| lines.push(line),
+                        true,
+                        &mut || false
+                    ));
                     let measured = measure.0.get();
                     let got: Vec<Vec<u8>> =
                         lines.iter().flat_map(|line| line.words.iter().map(|word| word.text.clone())).collect();
@@ -805,10 +851,12 @@ mod tests {
     fn hyphenates_at_the_line_end() {
         let mut block = block(BlockStyle::Left, "the hyphenation");
         // 110 px: "the" (30) + space + "hyphen-" (70) fits; the whole word does not.
-        let lines = layout(&mut block, 110, &Hyphenator::for_language("en"), true);
+        let lines = layout_with_spans(&mut block, 110, &Hyphenator::for_language("en"), true);
+        let (spans, lines): (Vec<_>, Vec<_>) = lines.into_iter().map(|(line, span)| (span, line)).unzip();
         assert_eq!(texts(&lines), ["the hyphen-", "ation"]);
-        // Both pieces come from the second source word.
-        assert_eq!((lines[0].source_first, lines[0].source_last, lines[1].source_first), (0, 1, 1));
+        // Both pieces are at the position of the second word.
+        let at = |byte| SourcePos::new(0, byte);
+        assert_eq!(spans, [at(0)..=at(4), at(4)..=at(4)]);
     }
 
     #[test]
@@ -835,7 +883,7 @@ mod tests {
         let mut lines = Vec::new();
         let mut polls = 0;
         // Abort after the breaks are computed, before any line is extracted.
-        let finished = block.layout_and_extract_lines(&context, &mut |line| lines.push(line), true, &mut || {
+        let finished = block.layout_and_extract_lines(&context, &mut |line, _| lines.push(line), true, &mut || {
             polls += 1;
             polls > 2
         });
@@ -846,11 +894,45 @@ mod tests {
     }
 
     #[test]
-    fn cjk_characters_are_separate_words() {
+    fn cjk_characters_are_separate_words_at_their_own_positions() {
         let mut block = ParsedText::new(BlockStyle::Left, 0, true, false);
-        block.add_word("ab中文c".as_bytes().to_vec(), Style::Regular);
+        block.add_word("ab中文c".as_bytes().to_vec(), Style::Regular, SourcePos::new(2, 100));
         assert_eq!(block.len(), 4);
-        assert_eq!(block.source_word_count(), 1);
+        let spans: Vec<_> = layout_with_spans(&mut block, 20, &Hyphenator::new(), true)
+            .into_iter()
+            .map(|(line, span)| (texts(std::slice::from_ref(&line)).remove(0), span))
+            .collect();
+        let at = |byte| SourcePos::new(2, byte);
+        assert_eq!(
+            spans,
+            [
+                ("ab".to_string(), at(100)..=at(100)),
+                ("中".to_string(), at(102)..=at(102)),
+                ("文".to_string(), at(105)..=at(105)),
+                ("c".to_string(), at(108)..=at(108)),
+            ]
+        );
+        // Offsets saturate.
+        let mut block = ParsedText::new(BlockStyle::Left, 0, true, false);
+        block.add_word("中文".as_bytes().to_vec(), Style::Regular, SourcePos::new(0, u32::MAX - 1));
+        let last = layout_with_spans(&mut block, 10, &Hyphenator::new(), true).pop().unwrap().1;
+        assert_eq!(last, SourcePos::new(0, u32::MAX)..=SourcePos::new(0, u32::MAX));
+    }
+
+    #[test]
+    fn a_word_takes_no_more_room_with_its_position() {
+        // The text, the position and the style: four words of the target on a 32-bit chip and
+        // on a 64-bit host alike.
+        assert!(std::mem::size_of::<Word>() <= 4 * std::mem::size_of::<usize>());
+    }
+
+    #[test]
+    fn pieces_of_a_word_wider_than_the_line_keep_its_position() {
+        let mut block = block(BlockStyle::Left, "ab abcdefghijklmnop");
+        let spans: Vec<_> =
+            layout_with_spans(&mut block, 60, &Hyphenator::new(), true).into_iter().map(|(_, span)| span).collect();
+        let at = |byte| SourcePos::new(0, byte);
+        assert_eq!(spans, [at(0)..=at(0), at(3)..=at(3), at(3)..=at(3), at(3)..=at(3)]);
     }
 
     #[test]
@@ -866,7 +948,7 @@ mod tests {
     fn indents_the_first_line_once() {
         let mut block = ParsedText::new(BlockStyle::Left, 2, true, false);
         for word in ["aaa", "bbb", "ccc"] {
-            block.add_word(word.as_bytes().to_vec(), Style::Regular);
+            block.add_word(word.as_bytes().to_vec(), Style::Regular, SourcePos::START);
         }
         let lines = layout(&mut block, 80, &Hyphenator::new(), true);
         assert_eq!(lines[0].words[0].text, "\u{2003}aaa".as_bytes());
