@@ -537,6 +537,34 @@ fn the_number_of_chapters_is_capped() {
 }
 
 #[test]
+fn the_title_of_a_chapter_past_the_cap_names_no_other() {
+    // The chapters start in blocks already on a page (after a line break), and the last one kept
+    // has no title.
+    let mut events = Vec::new();
+    for chapter in 0..=MAX_SECTIONS {
+        events.extend([
+            Owned::BlockStart(Block::PARAGRAPH),
+            Owned::Run(format!("w{chapter}"), InlineStyle::REGULAR),
+            Owned::LineBreak,
+        ]);
+        match chapter {
+            _ if chapter < MAX_SECTIONS - 1 => events.push(Owned::Chapter(format!("c{chapter}"))),
+            _ if chapter == MAX_SECTIONS - 1 => events.push(Owned::Chapter(String::new())),
+            _ => events.extend([
+                Owned::Chapter(String::new()),
+                Owned::TitleStart,
+                Owned::Run("intruder".into(), InlineStyle::BOLD),
+                Owned::TitleEnd,
+            ]),
+        }
+        events.push(Owned::BlockEnd);
+    }
+    let (_, sections) = paginate_long(events, LongBlocks::Cut, config(), 50);
+    assert_eq!(sections.len(), MAX_SECTIONS);
+    assert_eq!(sections.last().map(|section| section.title.as_str()), Some(""));
+}
+
+#[test]
 fn an_abort_is_polled_every_twenty_soft_breaks_even_without_other_events() {
     // A source that drops the words of many lines: soft breaks and nothing else.
     let events = vec![Owned::SoftBreak; 10_000];

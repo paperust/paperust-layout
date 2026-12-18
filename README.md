@@ -73,15 +73,16 @@ keep the pages of a book on the SD card (its own page cache).
   `MAX_RUN_BYTES` of paperust-doc, 256 bytes; debug builds assert it) with the place of its next
   word (freed between batches once its words are in the block), a queue of at most 8 steps held
   in place, and the chapters found (`MAX_SECTIONS`). With `with_html_blocks` it holds also the
-  lines of one block past the page limit (at most one window of `MAX_WORDS_PER_BLOCK` words), the
-  first page of each file of the book, the anchors bound so far (the source sends only the ids
-  something refers to) and at most 32 anchors waiting for their page.
+  lines past the page limit of one block (its mark plus one text piece of at most one window of
+  `MAX_WORDS_PER_BLOCK` words), the first page of each file of the book, the anchors bound so far
+  (a 64-bit hash of each id with its page; the source sends only the ids something refers to) and
+  at most 32 anchors waiting for their page.
 - `MAX_SECTIONS` (1000) chapters are kept per book and `MAX_SECTION_TITLE_BYTES` (120) bytes per
   title; `Section::push_title_word` and the sources enforce the second, the `Paginator` and the
   format parsers the first.
 - No `unsafe` code (`unsafe_code = "forbid"` in `[workspace.lints.rust]`), and no `unwrap`,
   `expect` or `panic!` outside tests.
-- The crate has no fuzz targets of its own; the `txt`, `markdown`, `fb2`, `html_chapter` and `epub`
+- The crate has no fuzz targets of its own; the `txt`, `markdown`, `fb2`, `html` and `epub`
   targets and the hostile books
   of paperust-formats run the `Paginator` and the line breaking on hostile input.
 
