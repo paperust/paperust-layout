@@ -200,13 +200,14 @@ impl ParsedText {
 
     /// Adds a word that starts at `pos` in the source. CJK characters become one word each,
     /// because a line may break between them, each at its own offset from `pos` (saturating).
-    pub fn add_word(&mut self, word: Vec<u8>, style: Style, pos: SourcePos) {
+    /// Returns the position of the last of them, `pos` for a word without them.
+    pub fn add_word(&mut self, word: Vec<u8>, style: Style, pos: SourcePos) -> SourcePos {
         if word.is_empty() {
-            return;
+            return pos;
         }
         if !Codepoints::new(&word).any(is_cjk) {
             self.words.push_back(Word::new(word, style, pos));
-            return;
+            return pos;
         }
 
         let at = |offset: usize| {
@@ -236,6 +237,7 @@ impl ParsedText {
         if !run.is_empty() {
             self.words.push_back(Word::new(run, style, at(run_start)));
         }
+        self.words.back().map_or(pos, Word::pos)
     }
 
     /// Joins the pieces of words that an interrupted layout split at line ends.

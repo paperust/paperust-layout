@@ -1,7 +1,5 @@
 //! The interface between book formats and the reader.
 
-use paperust_doc::SourcePos;
-
 use crate::measure::TextMeasure;
 use crate::page::Page;
 
@@ -10,9 +8,6 @@ use crate::page::Page;
 pub struct Section {
     /// The page on which the chapter starts, counted from the start of the book.
     pub page: u32,
-    /// Where the chapter starts in the source: the position of its first word or picture, which
-    /// finds its page in any layout ([`crate::Placed`]).
-    pub pos: SourcePos,
     /// The chapter title; empty if the book gives none.
     pub title: String,
 }
