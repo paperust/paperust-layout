@@ -22,14 +22,20 @@ pub const MAX_SECTION_TITLE_BYTES: usize = 120;
 impl Section {
     /// Adds a word to the title, separated by a space, up to [`MAX_SECTION_TITLE_BYTES`].
     pub fn push_title_word(&mut self, word: &[u8]) {
-        let word = String::from_utf8_lossy(word);
-        let separator = usize::from(!self.title.is_empty());
-        if self.title.len() + separator + word.len() <= MAX_SECTION_TITLE_BYTES {
-            if separator == 1 {
-                self.title.push(' ');
-            }
-            self.title.push_str(&word);
+        push_title_word(&mut self.title, word);
+    }
+}
+
+/// Adds a word to a chapter title, separated by a space, up to [`MAX_SECTION_TITLE_BYTES`]; a
+/// word that does not fit is left out.
+pub(crate) fn push_title_word(title: &mut String, word: &[u8]) {
+    let word = String::from_utf8_lossy(word);
+    let separator = usize::from(!title.is_empty());
+    if title.len() + separator + word.len() <= MAX_SECTION_TITLE_BYTES {
+        if separator == 1 {
+            title.push(' ');
         }
+        title.push_str(&word);
     }
 }
 

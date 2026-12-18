@@ -3,8 +3,8 @@
 use std::io;
 
 use paperust_doc::{
-    Align, Block, Direction, Event, EventSource, Image, ImageHandle, InlineStyle, Located, MAX_RUN_BYTES, Progress,
-    Role, SourcePos,
+    Align, Block, Direction, Event, EventSource, Image, ImageHandle, InlineStyle, Insets, Located, MAX_RUN_BYTES,
+    Progress, Role, SourcePos,
 };
 use paperust_fonts::Style;
 use paperust_layout::{
@@ -47,6 +47,10 @@ enum Owned {
     Image(Image),
     PageBreak,
     BlockEnd,
+    SpaceBelow(u16),
+    Anchor(&'static str),
+    /// Not an event: the events after it are in the file `spine` of the book.
+    Spine(u16),
 }
 
 /// A source that plays a list of events, counts its pauses and can fail once. Before each event
@@ -57,11 +61,12 @@ struct Script {
     pauses: u32,
     fail_at: Option<usize>,
     slow: Vec<usize>,
+    spine: u16,
 }
 
 impl Script {
     fn new(events: Vec<Owned>) -> Self {
-        Self { events, next: 0, pauses: 0, fail_at: None, slow: Vec::new() }
+        Self { events, next: 0, pauses: 0, fail_at: None, slow: Vec::new(), spine: 0 }
     }
 }
 
@@ -78,8 +83,12 @@ impl EventSource for Script {
             self.fail_at = None;
             return Err(io::Error::other("a read error"));
         }
+        while let Some(Owned::Spine(spine)) = self.events.get(self.next) {
+            self.spine = *spine;
+            self.next += 1;
+        }
         let Some(owned) = self.events.get(self.next) else { return Ok(None) };
-        let pos = SourcePos::new(0, self.next as u32);
+        let pos = SourcePos::new(self.spine, self.next as u32);
         self.next += 1;
         let event = match owned {
             Owned::Language(tag) => Event::Language(tag),
@@ -97,6 +106,9 @@ impl EventSource for Script {
             Owned::Image(image) => Event::Image(*image),
             Owned::PageBreak => Event::PageBreak,
             Owned::BlockEnd => Event::BlockEnd,
+            Owned::SpaceBelow(bottom) => Event::SpaceBelow(*bottom),
+            Owned::Anchor(id) => Event::Anchor(id),
+            Owned::Spine(_) => unreachable!("skipped above"),
         };
         Ok(Some(Located { pos, event }))
     }
@@ -170,7 +182,7 @@ fn lines(pages: &[Page]) -> Vec<String> {
 fn book() -> Vec<Owned> {
     let mut events = vec![Owned::Language("en")];
     for chapter in 0..6 {
-        events.push(Owned::BlockStart(Block { role: Role::Heading(1), align: Align::Center }));
+        events.push(Owned::BlockStart(Block::new(Role::Heading(1), Align::Center)));
         events.push(Owned::Run(format!("Chapter {chapter}"), InlineStyle::BOLD));
         events.push(Owned::BlockEnd);
         for paragraph in 0..5 {
@@ -233,14 +245,14 @@ fn every_word_is_on_a_page_once_and_no_line_is_too_wide() {
 #[test]
 fn styles_and_alignment_come_from_the_events() {
     let events = vec![
-        Owned::BlockStart(Block { role: Role::Heading(2), align: Align::Center }),
+        Owned::BlockStart(Block::new(Role::Heading(2), Align::Center)),
         Owned::Run("Title".into(), InlineStyle::BOLD_ITALIC),
         Owned::BlockEnd,
         Owned::BlockStart(Block::PARAGRAPH),
         Owned::Run("plain".into(), InlineStyle::REGULAR),
         Owned::Run("bold".into(), InlineStyle::BOLD),
         Owned::BlockEnd,
-        Owned::BlockStart(Block { role: Role::Quote, align: Align::Right }),
+        Owned::BlockStart(Block::new(Role::Quote, Align::Right)),
         Owned::Run("right".into(), InlineStyle::ITALIC),
         Owned::BlockEnd,
     ];
@@ -288,7 +300,7 @@ fn a_right_to_left_direction_turns_the_open_block_and_the_rest() {
         Owned::Direction(Direction::Rtl),
         Owned::Run("after".into(), InlineStyle::REGULAR),
         Owned::BlockEnd,
-        Owned::BlockStart(Block { role: Role::Paragraph, align: Align::Left }),
+        Owned::BlockStart(Block::new(Role::Paragraph, Align::Left)),
         Owned::Run("later".into(), InlineStyle::REGULAR),
         Owned::BlockEnd,
     ];
@@ -472,7 +484,7 @@ fn a_long_block_takes_every_word_until_a_soft_break() {
 
 #[test]
 fn chapters_get_the_page_of_the_first_line_of_their_block() {
-    let heading = Block { role: Role::Heading(1), align: Align::Center };
+    let heading = Block::new(Role::Heading(1), Align::Center);
     let mut events = vec![Owned::Chapter("outside a block".into())];
     events.extend(paragraph(&"lorem ipsum ".repeat(30)));
     // Announced before the block's lines are laid out.
@@ -749,7 +761,7 @@ fn a_page_break_starts_at_the_top_even_on_an_empty_page() {
 
 fn heading(text: &str) -> Vec<Owned> {
     vec![
-        Owned::BlockStart(Block { role: Role::Heading(1), align: Align::Center }),
+        Owned::BlockStart(Block::new(Role::Heading(1), Align::Center)),
         Owned::Run(text.into(), InlineStyle::BOLD),
         Owned::BlockEnd,
     ]
@@ -830,4 +842,106 @@ fn a_source_stopped_in_a_slow_event_goes_on_in_the_next_batch() {
     }
     assert!(interrupted > 3, "{interrupted} stops");
     assert_eq!(pages, whole);
+}
+
+/// Lays out a script by the rules of HTML in batches of `batch` pages.
+fn paginate_html(events: Vec<Owned>, batch: u32) -> (Vec<Page>, Paginated<Script>) {
+    let mut parser =
+        Paginated::new(Script::new(events), config()).with_html_blocks().with_long_blocks(LongBlocks::MarkAtSoftBreak);
+    let mut pages = Vec::new();
+    while parser.has_more_content() {
+        assert!(parser.parse_pages(&Monospace, &mut |page| pages.push(page), batch, &mut || false));
+    }
+    (pages, parser)
+}
+
+/// The lines of the pages with their places: `x,y: words`.
+fn placed_lines(pages: &[Page]) -> Vec<String> {
+    let mut out = Vec::new();
+    for page in pages {
+        for element in &page.elements {
+            if let PageElement::Line { line, x, y, .. } = element {
+                let words: Vec<_> = line.words.iter().map(|word| String::from_utf8_lossy(&word.text)).collect();
+                out.push(format!("{x},{y}: {}", words.join(" ")));
+            }
+        }
+        out.push("--".into());
+    }
+    out
+}
+
+#[test]
+fn html_blocks_take_their_insets_and_the_space_below() {
+    let inset = Insets { top: 10, bottom: 0, left: 16, right: 24 };
+    let events = vec![
+        Owned::BlockStart(Block::PARAGRAPH.with_insets(inset)),
+        Owned::Run("one two three four five six".into(), InlineStyle::REGULAR),
+        Owned::SpaceBelow(7),
+        Owned::BlockEnd,
+        // A block that starts before any word restyles the open one instead of closing it.
+        Owned::BlockStart(Block::PARAGRAPH),
+        Owned::BlockStart(Block::new(Role::Paragraph, Align::Right)),
+        Owned::Run("seven".into(), InlineStyle::REGULAR),
+        Owned::BlockEnd,
+    ];
+    let (pages, _) = paginate_html(events, 0);
+    // Top inset once, lines between the side insets (120 pixels wide), then the bottom inset
+    // and the space between paragraphs.
+    assert_eq!(placed_lines(&pages), ["16,10: one two three", "16,30: four five six", "0,77: seven", "--"]);
+}
+
+#[test]
+fn html_parts_bind_their_anchors_and_end_on_a_page_of_their_own() {
+    let mut events = vec![Owned::Anchor("top")];
+    events.extend(paragraph("first"));
+    events.push(Owned::PageBreak);
+    events.push(Owned::Spine(1));
+    events.push(Owned::BlockStart(Block::PARAGRAPH));
+    events.push(Owned::BlockEnd);
+    // Waits for the page of what follows it: none in this file.
+    events.push(Owned::Anchor("end"));
+    events.push(Owned::PageBreak);
+    events.push(Owned::Spine(3));
+    events.extend(paragraph("second"));
+    events.push(Owned::Anchor("top"));
+    events.extend(paragraph(&"word ".repeat(40)));
+    for batch in [0, 1, 2] {
+        let (pages, parser) = paginate_html(events.clone(), batch);
+        let paginator = parser.paginator();
+        assert_eq!(
+            lines(&pages)[..5],
+            ["0: first", "--", "--", "0: second", "40: word word word word"],
+            "batch {batch}"
+        );
+        assert_eq!(
+            [paginator.anchor_page(0, "top"), paginator.anchor_page(1, "end"), paginator.anchor_page(3, "top")],
+            [Some(0), Some(1), Some(2)]
+        );
+        // A file skipped starts where the next one does.
+        let starts: Vec<_> = (0..5).map(|spine| paginator.part_start(spine)).collect();
+        assert_eq!(starts, [Some(0), Some(1), Some(2), Some(2), None]);
+        assert_eq!(paginator.parts_done(), 4);
+        assert_eq!(paginator.page_count() as usize, pages.len());
+    }
+}
+
+#[test]
+fn html_blocks_lay_out_alike_in_any_batches() {
+    // Long blocks of long words: the line breaking runs past the page limit.
+    let mut events = Vec::new();
+    for words in [3usize, 90, 400] {
+        events.push(Owned::BlockStart(Block::PARAGRAPH));
+        for word in 0..words {
+            events.push(Owned::Run(format!("w{}{} ", word, "x".repeat(word % 13)), InlineStyle::REGULAR));
+            if word % 7 == 6 {
+                events.push(Owned::SoftBreak);
+            }
+        }
+        events.push(Owned::BlockEnd);
+    }
+    let (whole, _) = paginate_html(events.clone(), 0);
+    assert!(whole.len() > 20, "{} pages", whole.len());
+    for batch in [1, 2, 3, 7] {
+        assert_eq!(paginate_html(events.clone(), batch).0, whole, "batches of {batch}");
+    }
 }

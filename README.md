@@ -5,8 +5,8 @@ Line breaking, justification, pagination of document events, and the `ContentPar
 The text layout of [Paperust](https://github.com/paperust/paperust), an independent project for
 [Xteink](https://www.xteink.com) e-paper readers. It turns the words of a paragraph into
 positioned lines and stacks the lines into pages, in bounded memory, and defines the interface
-every book format implements. The parsers of [paperust-formats](https://github.com/paperust/paperust-formats) feed it, plain
-text and Markdown through the events of [paperust-doc](https://github.com/paperust/paperust-doc), and
+every book format implements. The parsers of [paperust-formats](https://github.com/paperust/paperust-formats) feed it through
+the events of [paperust-doc](https://github.com/paperust/paperust-doc), and
 [paperust-app](https://github.com/paperust/paperust/tree/main/crates/paperust-app) uses its configuration and pages to
 keep the pages of a book on the SD card (its own page cache).
 
@@ -43,10 +43,17 @@ keep the pages of a book on the SD card (its own page cache).
   than 512 words is laid out (`Cut`, plain text: in pieces that indent again; `KeepLastLine`,
   Markdown: by its complete lines at each `SoftBreak`, the last line waiting for more words;
   `MovingMark`, FB2: by its complete lines whenever it reaches a mark that moves on after each
-  layout). `Paginated` pairs a source with it as a `ContentParser`. Plain text, Markdown and FB2
-  go through it; HTML/EPUB moves onto it next (`docs/DOC_IR.md` of the paperust repository). The
-  formats themselves are read by `TextSource`, `MarkdownSource` and `Fb2Source` of
-  paperust-formats.
+  layout; `MarkAtSoftBreak`, HTML: by its complete lines at the first `SoftBreak` past a mark).
+  `with_html_blocks` adds the rules of HTML and EPUB: a block's `Insets` (the top once, the lines
+  between the side insets, the bottom, as `SpaceBelow` sets it, before the paragraph spacing), a
+  `BlockStart` before any word restyles the open block, a picture ends the lines before it, each
+  file of the book (the `spine` of the positions) is a part that ends with a page of its own,
+  `Anchor` events bound to the page of the first line or picture after them
+  (`anchor_page(spine, id)`, `part_start(spine)`, `parts_done`), and a block whose line breaking
+  passes the page limit is broken to its end, its extra lines waiting for the next batch, so the
+  batch size does not change the pages here either. `Paginated` pairs a source with it as a
+  `ContentParser`. Every format goes through it; the formats themselves are read by the
+  `TextSource`, `MarkdownSource`, `Fb2Source` and `HtmlSource` of paperust-formats.
 - `ContentParser`: the trait of a book parser, resumable in batches: `parse_pages` with a page
   limit and a `should_abort` callback, `has_more_content`, `progress` and `sections`
   (`Section`: the first page and title of a chapter).
@@ -65,13 +72,17 @@ keep the pages of a book on the SD card (its own page cache).
   plus the words of one laid-out line), one picture waiting for its page, one copy of a run (at most
   `MAX_RUN_BYTES` of paperust-doc, 256 bytes; debug builds assert it) with the place of its next
   word (freed between batches once its words are in the block), a queue of at most 8 steps held
-  in place, and the chapters found (`MAX_SECTIONS`).
+  in place, and the chapters found (`MAX_SECTIONS`). With `with_html_blocks` it holds also the
+  lines of one block past the page limit (at most one window of `MAX_WORDS_PER_BLOCK` words), the
+  first page of each file of the book, the anchors bound so far (the source sends only the ids
+  something refers to) and at most 32 anchors waiting for their page.
 - `MAX_SECTIONS` (1000) chapters are kept per book and `MAX_SECTION_TITLE_BYTES` (120) bytes per
   title; `Section::push_title_word` and the sources enforce the second, the `Paginator` and the
   format parsers the first.
 - No `unsafe` code (`unsafe_code = "forbid"` in `[workspace.lints.rust]`), and no `unwrap`,
   `expect` or `panic!` outside tests.
-- The crate has no fuzz targets of its own; the `txt`, `markdown` and `fb2` targets and the hostile books
+- The crate has no fuzz targets of its own; the `txt`, `markdown`, `fb2`, `html_chapter` and `epub`
+  targets and the hostile books
   of paperust-formats run the `Paginator` and the line breaking on hostile input.
 
 ## Usage
