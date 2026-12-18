@@ -822,10 +822,12 @@ fn a_source_stopped_in_a_slow_event_goes_on_in_the_next_batch() {
             polls += 1;
             polls.is_power_of_two()
         });
-        if stopped && parser.last_error().is_some_and(|error| error.kind() == io::ErrorKind::Interrupted) {
+        // A stop is an abort, not an error of the source.
+        assert!(parser.last_error().is_none());
+        if stopped {
             interrupted += 1;
         }
     }
-    assert!(interrupted > 3, "{interrupted} stops in the source");
+    assert!(interrupted > 3, "{interrupted} stops");
     assert_eq!(pages, whole);
 }
