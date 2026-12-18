@@ -392,7 +392,9 @@ impl Paginator {
         self.finished
     }
 
-    /// The error of the source that stopped the last [`Paginator::paginate`] call, if one did.
+    /// The error of the source that stopped the last [`Paginator::paginate`] call, if one did. A
+    /// source that stopped because `should_abort` said so (an error of kind `Interrupted`) is
+    /// an abort, not an error, and leaves none.
     pub fn last_error(&self) -> Option<&io::Error> {
         self.error.as_ref()
     }
@@ -462,7 +464,9 @@ impl Paginator {
             }
             match source.next_event_or_abort(should_abort) {
                 Err(error) => {
-                    self.error = Some(error);
+                    if error.kind() != io::ErrorKind::Interrupted {
+                        self.error = Some(error);
+                    }
                     break false;
                 }
                 Ok(None) => {
@@ -835,7 +839,7 @@ impl<S: EventSource> Paginated<S> {
         &self.source
     }
 
-    /// The error of the source that stopped the last batch, if one did.
+    /// The error of the source that stopped the last batch, if one did; an abort leaves none.
     pub fn last_error(&self) -> Option<&io::Error> {
         self.paginator.last_error()
     }
