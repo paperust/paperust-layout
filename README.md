@@ -30,17 +30,22 @@ keep the pages of a book on the SD card (its own page cache).
   and lays them out: a `ParsedText` per block (alignment from the event or the reader's setting,
   inline styles to font styles, the language's hyphenation patterns when
   `RenderConfig::hyphenation` is on, right-to-left from a `Direction` event on), the paragraph
-  spacing after a block with words, line breaks, page breaks, chapters (`sections`: a `Chapter`
-  event gets the page of its block's first line), and a page limit per batch after which it
-  continues exactly where it stopped. The work of an event is a short queue of steps, so it never
+  spacing after a block with words, line breaks, empty lines, page breaks, chapters (`sections`: a
+  `Chapter` event gets the page of its block's first line, a `ChapterStart` the page it starts
+  on, named by the words between `TitleStart` and `TitleEnd`), pictures (placed as the C++
+  firmware places them in EPUB chapters, their file named by `with_image_names` from the handle
+  the image sink of the source gave them), and a page limit per batch after which it continues
+  exactly where it stopped. The work of an event is a short queue of steps, so it never
   keeps borrowed event text and the batch size does not change the pages. A failing source stops
   the batch, and `last_error` keeps its error until the next one. Where the formats differ, the
   paginator has an option, so that each keeps its pages: `LongBlocks` says how a block of more
   than 512 words is laid out (`Cut`, plain text: in pieces that indent again; `KeepLastLine`,
-  Markdown: by its complete lines at each `SoftBreak`, the last line waiting for more words).
-  `Paginated` pairs a source with it as a `ContentParser`. Plain text and Markdown go through it;
-  FB2 and HTML/EPUB move onto it next (`docs/DOC_IR.md` of the paperust repository). The formats
-  themselves are read by `TextSource` and `MarkdownSource` of paperust-formats.
+  Markdown: by its complete lines at each `SoftBreak`, the last line waiting for more words;
+  `MovingMark`, FB2: by its complete lines whenever it reaches a mark that moves on after each
+  layout). `Paginated` pairs a source with it as a `ContentParser`. Plain text, Markdown and FB2
+  go through it; HTML/EPUB moves onto it next (`docs/DOC_IR.md` of the paperust repository). The
+  formats themselves are read by `TextSource`, `MarkdownSource` and `Fb2Source` of
+  paperust-formats.
 - `ContentParser`: the trait of a book parser, resumable in batches: `parse_pages` with a page
   limit and a `should_abort` callback, `has_more_content`, `progress` and `sections`
   (`Section`: the first page and title of a chapter).
@@ -55,7 +60,8 @@ keep the pages of a book on the SD card (its own page cache).
   working memory stays bounded for a "paragraph" of any length.
 - The `Paginator` holds the page being filled, one block of at most `MAX_WORDS_PER_BLOCK` words
   (with `LongBlocks::KeepLastLine`, up to that many plus the words of one line of the source,
-  which the source bounds: Markdown reads lines of at most 64 KiB), one copy of a run (at most
+  which the source bounds: Markdown reads lines of at most 64 KiB; with `MovingMark`, that many
+  plus the words of one laid-out line), one picture waiting for its page, one copy of a run (at most
   `MAX_RUN_BYTES` of paperust-doc, 256 bytes; debug builds assert it) with the place of its next
   word, a queue of at most 8 steps, and the chapters found (`MAX_SECTIONS`).
 - `MAX_SECTIONS` (1000) chapters are kept per book and `MAX_SECTION_TITLE_BYTES` (120) bytes per
@@ -63,7 +69,7 @@ keep the pages of a book on the SD card (its own page cache).
   format parsers the first.
 - No `unsafe` code (`unsafe_code = "forbid"` in `[workspace.lints.rust]`), and no `unwrap`,
   `expect` or `panic!` outside tests.
-- The crate has no fuzz targets of its own; the `txt` and `markdown` targets and the hostile books
+- The crate has no fuzz targets of its own; the `txt`, `markdown` and `fb2` targets and the hostile books
   of paperust-formats run the `Paginator` and the line breaking on hostile input.
 
 ## Usage
