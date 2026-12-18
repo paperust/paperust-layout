@@ -84,9 +84,9 @@ own page cache).
   format parsers the first.
 - No `unsafe` code (`unsafe_code = "forbid"` in `[workspace.lints.rust]`), and no `unwrap`,
   `expect` or `panic!` outside tests.
-- The crate has no fuzz targets of its own; the hostile books of paperust-formats are laid out
-  through the `Paginator` and the line breaking by the tests of paperust-app
-  (`tests/hostile.rs`).
+- The crate has no fuzz targets of its own; the `book_*` targets of paperust-app
+  (`crates/paperust-app/fuzz`) and its tests of the hostile books of paperust-formats
+  (`tests/hostile.rs`) run the `Paginator` and the line breaking on hostile input.
 
 ## Usage
 
