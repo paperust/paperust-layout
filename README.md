@@ -5,10 +5,11 @@ Line breaking, justification, pagination of document events, and the `ContentPar
 The text layout of [Paperust](https://github.com/paperust/paperust), an independent project for
 [Xteink](https://www.xteink.com) e-paper readers. It turns the words of a paragraph into
 positioned lines and stacks the lines into pages, in bounded memory, and defines the interface
-every book format implements. The parsers of [paperust-formats](https://github.com/paperust/paperust-formats) feed it through
+every book format implements. The parsers of [paperust-formats](https://github.com/paperust/paperust-formats) emit
 the events of [paperust-doc](https://github.com/paperust/paperust-doc), and
-[paperust-app](https://github.com/paperust/paperust/tree/main/crates/paperust-app) uses its configuration and pages to
-keep the pages of a book on the SD card (its own page cache).
+[paperust-app](https://github.com/paperust/paperust/tree/main/crates/paperust-app) feeds them to
+the `Paginator` with the reader's settings and keeps the pages of a book on the SD card (its
+own page cache).
 
 ## Features
 
@@ -83,9 +84,9 @@ keep the pages of a book on the SD card (its own page cache).
   format parsers the first.
 - No `unsafe` code (`unsafe_code = "forbid"` in `[workspace.lints.rust]`), and no `unwrap`,
   `expect` or `panic!` outside tests.
-- The crate has no fuzz targets of its own; the `txt`, `markdown`, `fb2`, `html` and `epub`
-  targets and the hostile books
-  of paperust-formats run the `Paginator` and the line breaking on hostile input.
+- The crate has no fuzz targets of its own; the hostile books of paperust-formats are laid out
+  through the `Paginator` and the line breaking by the tests of paperust-app
+  (`tests/hostile.rs`).
 
 ## Usage
 
@@ -131,7 +132,7 @@ fn main() {
 }
 ```
 
-A book is paginated through a `ContentParser`, for example `Paginated::new(source, config)` over
+A book is paginated through a `ContentParser`, for example `Paginated::new(source, settings)` over
 an `EventSource` of paperust-doc: call `parse_pages(&measure, &mut on_page, 5, &mut should_abort)`
 while `has_more_content()` is true. The pages do not depend on the batch size. The paginator
 polls `should_abort` during the line breaking, once per 1024 events and once per 20 soft breaks
@@ -169,9 +170,9 @@ italic, copied from
 [paperust-builtin-fonts](https://github.com/paperust/paperust/tree/main/crates/paperust-builtin-fonts),
 which the tests measure with.
 
-The page snapshots of whole books, plain text included, live in paperust-formats, where the
-books are parsed. The unit tests in `src/` cover the cache key, the shaped measure and line
-breaking.
+The page snapshots of whole books, plain text included, live in paperust-app
+(`crates/paperust-app/testdata/pages`), which pairs the formats with the paginator. The unit
+tests in `src/` cover the shaped measure and line breaking.
 `tests/paginator.rs` lays out scripted event sources with a monospace measure: batch sizes,
 every word placed once and inside the line, styles, alignment, page breaks, blocks left open,
 direction, language, failing and aborting sources, abort polls per soft break, pauses, line breaks, long paragraphs by both
@@ -185,8 +186,7 @@ Depends on (normal dependencies):
 [paperust-fonts](https://github.com/paperust/paperust-fonts),
 [paperust-hyphen](https://github.com/paperust/paperust-hyphen).
 
-Used by [paperust-formats](https://github.com/paperust/paperust-formats) and
-[paperust-app](https://github.com/paperust/paperust/tree/main/crates/paperust-app).
+Used by [paperust-app](https://github.com/paperust/paperust/tree/main/crates/paperust-app).
 
 ## Documentation
 
