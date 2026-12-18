@@ -3,7 +3,8 @@
 use std::io;
 
 use paperust_doc::{
-    Align, Block, Direction, Event, EventSource, InlineStyle, Located, MAX_RUN_BYTES, Progress, Role, SourcePos,
+    Align, Block, Direction, Event, EventSource, Image, ImageHandle, InlineStyle, Located, MAX_RUN_BYTES, Progress,
+    Role, SourcePos,
 };
 use paperust_fonts::Style;
 use paperust_layout::{
@@ -38,25 +39,40 @@ enum Owned {
     LineBreak,
     SoftBreak,
     Chapter(String),
+    ChapterStart,
+    TitleStart,
+    TitleEnd,
+    EmptyLine,
+    Marker(String, InlineStyle),
+    Image(Image),
     PageBreak,
     BlockEnd,
 }
 
-/// A source that plays a list of events, counts its pauses and can fail once.
+/// A source that plays a list of events, counts its pauses and can fail once. Before each event
+/// at an index of `slow` it polls for an abort, as a source does before work that takes long.
 struct Script {
     events: Vec<Owned>,
     next: usize,
     pauses: u32,
     fail_at: Option<usize>,
+    slow: Vec<usize>,
 }
 
 impl Script {
     fn new(events: Vec<Owned>) -> Self {
-        Self { events, next: 0, pauses: 0, fail_at: None }
+        Self { events, next: 0, pauses: 0, fail_at: None, slow: Vec::new() }
     }
 }
 
 impl EventSource for Script {
+    fn next_event_or_abort(&mut self, should_abort: &mut dyn FnMut() -> bool) -> io::Result<Option<Located<'_>>> {
+        if self.slow.contains(&self.next) && should_abort() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+        }
+        self.next_event()
+    }
+
     fn next_event(&mut self) -> io::Result<Option<Located<'_>>> {
         if self.fail_at == Some(self.next) {
             self.fail_at = None;
@@ -73,6 +89,12 @@ impl EventSource for Script {
             Owned::LineBreak => Event::LineBreak,
             Owned::SoftBreak => Event::SoftBreak,
             Owned::Chapter(title) => Event::Chapter(title),
+            Owned::ChapterStart => Event::ChapterStart,
+            Owned::TitleStart => Event::TitleStart,
+            Owned::TitleEnd => Event::TitleEnd,
+            Owned::EmptyLine => Event::EmptyLine,
+            Owned::Marker(text, style) => Event::Marker { text: text.as_bytes(), style: *style },
+            Owned::Image(image) => Event::Image(*image),
             Owned::PageBreak => Event::PageBreak,
             Owned::BlockEnd => Event::BlockEnd,
         };
@@ -522,4 +544,288 @@ fn an_abort_is_polled_every_twenty_soft_breaks_even_without_other_events() {
         false
     }));
     assert!(polls >= 10_000 / 20, "{polls} polls");
+}
+
+/// A paragraph of one-word runs, as FB2 gives them.
+fn word_runs(words: usize) -> Vec<Owned> {
+    let mut events = vec![Owned::BlockStart(Block::PARAGRAPH)];
+    events.extend((0..words).map(|word| Owned::Run(format!("w{word}"), InlineStyle::REGULAR)));
+    events.push(Owned::BlockEnd);
+    events
+}
+
+#[test]
+fn a_moving_mark_lays_out_complete_lines_as_the_words_come() {
+    let config = RenderConfig { indent_level: 2, ..config() };
+    let (whole, _) = paginate_long(word_runs(1300), LongBlocks::MovingMark, config.clone(), 0);
+    for batch in [1, 2, 5] {
+        assert_eq!(paginate_long(word_runs(1300), LongBlocks::MovingMark, config.clone(), batch).0, whole);
+    }
+    // One block, every word once and in order.
+    assert_eq!(indented_lines(&whole), 1);
+    let words: Vec<String> = whole
+        .iter()
+        .flat_map(Page::lines)
+        .flat_map(|(line, ..)| {
+            line.words.iter().map(|word| String::from_utf8_lossy(&word.text).trim_start().to_string())
+        })
+        .collect();
+    assert_eq!(words, (0..1300).map(|word| format!("w{word}")).collect::<Vec<_>>());
+    // With short last lines the mark stays at 512 words: as a soft break after every word.
+    let mut lined = vec![Owned::BlockStart(Block::PARAGRAPH)];
+    for word in 0..1300 {
+        lined.extend([Owned::Run(format!("w{word}"), InlineStyle::REGULAR), Owned::SoftBreak]);
+    }
+    lined.push(Owned::BlockEnd);
+    assert_eq!(paginate_long(lined, LongBlocks::KeepLastLine, config.clone(), 0).0, whole);
+    // Words of a run are checked one by one; the rest of the run waits for the layout.
+    let mut runs = vec![Owned::BlockStart(Block::PARAGRAPH)];
+    runs.extend((0..130).map(|run| {
+        Owned::Run(
+            (run * 10..run * 10 + 10).map(|word| format!("w{word}")).collect::<Vec<_>>().join(" "),
+            InlineStyle::REGULAR,
+        )
+    }));
+    runs.push(Owned::BlockEnd);
+    assert_eq!(paginate_long(runs, LongBlocks::MovingMark, config, 3).0, whole);
+}
+
+/// Lays out a script with a rule for long blocks in one batch; the pages and the polls for an
+/// abort, of which the line breaking makes a few per layout.
+fn polls_of(events: Vec<Owned>, rule: LongBlocks, config: RenderConfig) -> (Vec<Page>, u32) {
+    let mut parser = Paginated::new(Script::new(events), config).with_long_blocks(rule);
+    let (mut pages, mut polls) = (Vec::new(), 0);
+    assert!(parser.parse_pages(&Monospace, &mut |page| pages.push(page), 0, &mut || {
+        polls += 1;
+        false
+    }));
+    (pages, polls)
+}
+
+#[test]
+fn a_moving_mark_moves_past_a_last_line_of_a_window() {
+    // A page wide enough for 500 words in a line: the first layout, at 512 words, keeps them all
+    // as the last line. The mark then moves on by 512 words, so the block is not laid out again
+    // at the next word (as a mark left at 512, or a soft break after every word, does), with the
+    // same lines: the windows of the line breaking start at the same words.
+    let wide = RenderConfig { viewport_width: 20_000, viewport_height: 400, ..config() };
+    let (pages, polls) = polls_of(word_runs(1300), LongBlocks::MovingMark, wide.clone());
+    let lines: Vec<_> = pages.iter().flat_map(Page::lines).map(|(line, ..)| line.words.len()).collect();
+    assert_eq!(lines, [512, 498, 290]);
+    assert_eq!(paginate_long(word_runs(1300), LongBlocks::MovingMark, wide.clone(), 1).0, pages);
+    let mut lined = vec![Owned::BlockStart(Block::PARAGRAPH)];
+    for word in 0..1300 {
+        lined.extend([Owned::Run(format!("w{word}"), InlineStyle::REGULAR), Owned::SoftBreak]);
+    }
+    lined.push(Owned::BlockEnd);
+    let (every_word, many_polls) = polls_of(lined, LongBlocks::KeepLastLine, wide);
+    assert_eq!(every_word, pages);
+    assert!(polls + 30 < many_polls, "{polls} polls against {many_polls}");
+}
+
+#[test]
+fn an_empty_line_moves_the_next_line_down() {
+    let events = vec![
+        Owned::BlockStart(Block::PARAGRAPH),
+        Owned::Run("one".into(), InlineStyle::REGULAR),
+        Owned::BlockEnd,
+        Owned::EmptyLine,
+        Owned::BlockStart(Block::PARAGRAPH),
+        Owned::Run("two".into(), InlineStyle::REGULAR),
+        // Inside a block: the words so far are laid out, the block goes on indented again.
+        Owned::EmptyLine,
+        Owned::Run("three".into(), InlineStyle::REGULAR),
+        Owned::BlockEnd,
+    ];
+    let config = RenderConfig { indent_level: 2, viewport_height: 200, ..config() };
+    let pages = paginate(events, config, 0);
+    assert_eq!(lines(&pages), ["0: \u{2003}one", "60: \u{2003}two", "100: \u{2003}three", "--"]);
+}
+
+#[test]
+fn a_marker_is_one_word_with_its_spaces() {
+    let events = vec![
+        Owned::Marker("[Image: a b c]".into(), InlineStyle::ITALIC),
+        Owned::Run("after it".into(), InlineStyle::REGULAR),
+        Owned::BlockEnd,
+    ];
+    let pages = paginate(events, config(), 0);
+    let words: Vec<_> = pages[0].lines().flat_map(|(line, ..)| line.words.clone()).collect();
+    assert_eq!(words[0].text, b"[Image: a b c]");
+    assert_eq!(words[0].style, Style::Italic);
+    assert_eq!(words.len(), 3);
+}
+
+fn picture(handle: u64, width: u16, height: u16) -> Owned {
+    Owned::Image(Image { handle: ImageHandle(handle), width, height })
+}
+
+/// The pages as text: lines as `y: words`, pictures as `[path w x h at x,y]`.
+fn elements(pages: &[Page]) -> Vec<String> {
+    let mut out = Vec::new();
+    for page in pages {
+        for element in &page.elements {
+            out.push(match element {
+                PageElement::Line { line, y, .. } => {
+                    let words: Vec<_> = line.words.iter().map(|word| String::from_utf8_lossy(&word.text)).collect();
+                    format!("{y}: {}", words.join(" "))
+                }
+                PageElement::Image { path, x, y, width, height } => format!("[{path} {width}x{height} at {x},{y}]"),
+            });
+        }
+        out.push("--".into());
+    }
+    out
+}
+
+#[test]
+fn pictures_are_placed_as_the_html_and_fb2_fillers_placed_them() {
+    let mut events = paragraph("before");
+    // Fits below the text, centred, a line of space below it.
+    events.push(picture(1, 100, 30));
+    // Does not fit below it: on the next page, the text after it below.
+    events.push(picture(2, 160, 40));
+    events.extend(paragraph("after"));
+    // Taller than half the page: on a page of its own, centred on it.
+    events.push(picture(3, 60, 70));
+    // A picture in a paragraph splits it.
+    events.extend([
+        Owned::BlockStart(Block::PARAGRAPH),
+        Owned::Run("left".into(), InlineStyle::REGULAR),
+        picture(4, 20, 20),
+        Owned::Run("right".into(), InlineStyle::REGULAR),
+        Owned::BlockEnd,
+    ]);
+    let pages = paginate(events.clone(), config(), 0);
+    assert_eq!(
+        elements(&pages),
+        [
+            "0: before",
+            "[0000000000000001 100x30 at 30,40]",
+            "--",
+            "[0000000000000002 160x40 at 0,0]",
+            "60: after",
+            "--",
+            "[0000000000000003 60x70 at 50,15]",
+            "--",
+            "0: left",
+            "[0000000000000004 20x20 at 70,20]",
+            "60: right",
+            "--",
+        ]
+    );
+    for batch in [1, 2] {
+        assert_eq!(paginate(events.clone(), config(), batch), pages, "batches of {batch}");
+    }
+    // The application names the files.
+    let mut parser =
+        Paginated::new(Script::new(events), config()).with_image_names(|handle| format!("/images/{}.bmp", handle.0));
+    let mut named = Vec::new();
+    while parser.has_more_content() {
+        assert!(parser.parse_pages(&Monospace, &mut |page| named.push(page), 0, &mut || false));
+    }
+    assert_eq!(elements(&named)[1], "[/images/1.bmp 100x30 at 30,40]");
+}
+
+#[test]
+fn a_tall_picture_below_empty_space_leaves_an_empty_page() {
+    // An empty line at the top of a page: the space counts, so the tall picture goes to the next
+    // page and the page it leaves is emitted empty, as the fillers before the paginator did.
+    let events = vec![Owned::EmptyLine, picture(5, 60, 70), Owned::EmptyLine, picture(6, 60, 70)];
+    let pages = paginate(events, config(), 0);
+    assert_eq!(
+        elements(&pages),
+        ["--", "[0000000000000005 60x70 at 50,15]", "--", "--", "[0000000000000006 60x70 at 50,15]", "--"]
+    );
+}
+
+#[test]
+fn a_page_break_starts_at_the_top_even_on_an_empty_page() {
+    let mut events = vec![Owned::EmptyLine, Owned::EmptyLine, Owned::PageBreak];
+    events.extend(paragraph("top"));
+    let pages = paginate(events, config(), 0);
+    assert_eq!(lines(&pages), ["0: top", "--"]);
+}
+
+fn heading(text: &str) -> Vec<Owned> {
+    vec![
+        Owned::BlockStart(Block { role: Role::Heading(1), align: Align::Center }),
+        Owned::Run(text.into(), InlineStyle::BOLD),
+        Owned::BlockEnd,
+    ]
+}
+
+#[test]
+fn chapters_start_where_they_are_announced_and_titles_name_them() {
+    let mut events = vec![Owned::ChapterStart];
+    events.extend(paragraph(&"lorem ipsum ".repeat(30)));
+    // Two chapters that start with nothing between them (a section that opens with a section)
+    // are one; a title of two blocks names it.
+    events.extend([Owned::ChapterStart, Owned::PageBreak, Owned::ChapterStart, Owned::PageBreak, Owned::TitleStart]);
+    events.extend(heading("Part"));
+    events.extend(heading("one"));
+    events.push(Owned::TitleEnd);
+    events.extend(paragraph(&"dolor sit ".repeat(40)));
+    // A second title of the chapter, and words after a title, name nothing.
+    events.push(Owned::TitleStart);
+    events.extend(heading("Again"));
+    events.push(Owned::TitleEnd);
+    events.extend(heading("after"));
+    // A chapter without text, at the end: on the page after the last.
+    events.extend([Owned::ChapterStart, Owned::PageBreak]);
+    let (pages, sections) = paginate_long(events.clone(), LongBlocks::MovingMark, config(), 0);
+    let page_of = |text: &str| {
+        pages.iter().position(|page| page.lines().any(|(line, ..)| line.words[0].text.starts_with(text.as_bytes())))
+    };
+    let part = page_of("Part").unwrap() as u32;
+    assert_eq!(
+        sections,
+        [
+            Section { page: 0, title: String::new() },
+            Section { page: part, title: "Part one".into() },
+            Section { page: pages.len() as u32, title: String::new() },
+        ]
+    );
+    // A chapter without a title takes the next title; a title before any chapter names none.
+    let mut untitled = vec![Owned::TitleStart];
+    untitled.extend(heading("Book"));
+    untitled.extend([Owned::TitleEnd, Owned::ChapterStart]);
+    untitled.extend(paragraph("text"));
+    untitled.push(Owned::TitleStart);
+    untitled.extend(heading("Late"));
+    untitled.push(Owned::TitleEnd);
+    assert_eq!(
+        paginate_long(untitled, LongBlocks::MovingMark, config(), 0).1,
+        [Section { page: 0, title: "Late".into() }]
+    );
+    // A batch that ends at the page break already lists the chapter after it.
+    let mut parser = Paginated::new(Script::new(events), config()).with_long_blocks(LongBlocks::MovingMark);
+    let mut count = 0;
+    while count < part {
+        assert!(parser.parse_pages(&Monospace, &mut |_| count += 1, 1, &mut || false));
+    }
+    assert_eq!(parser.sections().len(), 2);
+    assert_eq!(parser.sections()[1].page, part);
+}
+
+#[test]
+fn a_source_stopped_in_a_slow_event_goes_on_in_the_next_batch() {
+    let whole = paginate(book(), config(), 0);
+    let mut script = Script::new(book());
+    script.slow = (0..book().len()).collect();
+    let mut parser = Paginated::new(script, config());
+    let mut pages = Vec::new();
+    let (mut polls, mut interrupted) = (0u32, 0);
+    while parser.has_more_content() {
+        // Ever rarer stops, so that the work gets through.
+        let stopped = !parser.parse_pages(&Monospace, &mut |page| pages.push(page), 3, &mut || {
+            polls += 1;
+            polls.is_power_of_two()
+        });
+        if stopped && parser.last_error().is_some_and(|error| error.kind() == io::ErrorKind::Interrupted) {
+            interrupted += 1;
+        }
+    }
+    assert!(interrupted > 3, "{interrupted} stops in the source");
+    assert_eq!(pages, whole);
 }
