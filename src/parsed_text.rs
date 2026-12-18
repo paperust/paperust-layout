@@ -175,6 +175,11 @@ impl ParsedText {
         self.words.is_empty()
     }
 
+    /// Frees the memory of the word queue while it is empty, as between batches.
+    pub fn shrink_to_fit(&mut self) {
+        self.words.shrink_to_fit();
+    }
+
     /// Number of `add_word` calls so far.
     pub fn source_word_count(&self) -> u32 {
         self.next_source
