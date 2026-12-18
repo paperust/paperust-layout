@@ -6,7 +6,7 @@ The text layout of [Paperust](https://github.com/paperust/paperust), an independ
 [Xteink](https://www.xteink.com) e-paper readers. It turns the words of a paragraph into
 positioned lines and stacks the lines into pages, in bounded memory, and defines the interface
 every book format implements. The parsers of [paperust-formats](https://github.com/paperust/paperust-formats) feed it, plain
-text through the events of [paperust-doc](https://github.com/paperust/paperust-doc), and
+text and Markdown through the events of [paperust-doc](https://github.com/paperust/paperust-doc), and
 [paperust-app](https://github.com/paperust/paperust/tree/main/crates/paperust-app) uses its configuration and pages to
 keep the pages of a book on the SD card (its own page cache).
 
@@ -30,13 +30,17 @@ keep the pages of a book on the SD card (its own page cache).
   and lays them out: a `ParsedText` per block (alignment from the event or the reader's setting,
   inline styles to font styles, the language's hyphenation patterns when
   `RenderConfig::hyphenation` is on, right-to-left from a `Direction` event on), the paragraph
-  spacing after a block with words, line breaks, page breaks, and a page limit per batch after
-  which it continues exactly where it stopped. The work of an event is a short queue of steps,
-  so it never keeps borrowed event text and the batch size does not change the pages. A failing
-  source stops the batch, and `last_error` keeps its error until the next one.
-  `Paginated` pairs a source with it as a `ContentParser`. Plain text goes through it; the other
-  formats move onto it one by one (`docs/DOC_IR.md` of the paperust repository). Plain text
-  itself, with its encodings, is read by `TextSource` of paperust-formats.
+  spacing after a block with words, line breaks, page breaks, chapters (`sections`: a `Chapter`
+  event gets the page of its block's first line), and a page limit per batch after which it
+  continues exactly where it stopped. The work of an event is a short queue of steps, so it never
+  keeps borrowed event text and the batch size does not change the pages. A failing source stops
+  the batch, and `last_error` keeps its error until the next one. Where the formats differ, the
+  paginator has an option, so that each keeps its pages: `LongBlocks` says how a block of more
+  than 512 words is laid out (`Cut`, plain text: in pieces that indent again; `KeepLastLine`,
+  Markdown: by its complete lines at each `SoftBreak`, the last line waiting for more words).
+  `Paginated` pairs a source with it as a `ContentParser`. Plain text and Markdown go through it;
+  FB2 and HTML/EPUB move onto it next (`docs/DOC_IR.md` of the paperust repository). The formats
+  themselves are read by `TextSource` and `MarkdownSource` of paperust-formats.
 - `ContentParser`: the trait of a book parser, resumable in batches: `parse_pages` with a page
   limit and a `should_abort` callback, `has_more_content`, `progress` and `sections`
   (`Section`: the first page and title of a chapter).
@@ -49,15 +53,18 @@ keep the pages of a book on the SD card (its own page cache).
 
 - A block longer than `MAX_WORDS_PER_BLOCK` (512) words is laid out in windows of that size, so
   working memory stays bounded for a "paragraph" of any length.
-- The `Paginator` holds the page being filled, one block of at most `MAX_WORDS_PER_BLOCK` words,
-  one copy of a run (at most `MAX_RUN_BYTES` of paperust-doc, 256 bytes; debug builds assert it)
-  with the place of its next word, and a queue of at most 8 steps.
+- The `Paginator` holds the page being filled, one block of at most `MAX_WORDS_PER_BLOCK` words
+  (with `LongBlocks::KeepLastLine`, up to that many plus the words of one line of the source,
+  which the source bounds: Markdown reads lines of at most 64 KiB), one copy of a run (at most
+  `MAX_RUN_BYTES` of paperust-doc, 256 bytes; debug builds assert it) with the place of its next
+  word, a queue of at most 8 steps, and the chapters found (`MAX_SECTIONS`).
 - `MAX_SECTIONS` (1000) chapters are kept per book and `MAX_SECTION_TITLE_BYTES` (120) bytes per
-  title; `Section::push_title_word` enforces the second, the format parsers the first.
+  title; `Section::push_title_word` and the sources enforce the second, the `Paginator` and the
+  format parsers the first.
 - No `unsafe` code (`unsafe_code = "forbid"` in `[workspace.lints.rust]`), and no `unwrap`,
   `expect` or `panic!` outside tests.
-- The crate has no fuzz targets of its own; the `txt` target and the hostile books of
-  paperust-formats run the `Paginator` and the line breaking on hostile input.
+- The crate has no fuzz targets of its own; the `txt` and `markdown` targets and the hostile books
+  of paperust-formats run the `Paginator` and the line breaking on hostile input.
 
 ## Usage
 
@@ -144,7 +151,8 @@ books are parsed. The unit tests in `src/` cover the cache key, the shaped measu
 breaking.
 `tests/paginator.rs` lays out scripted event sources with a monospace measure: batch sizes,
 every word placed once and inside the line, styles, alignment, page breaks, blocks left open,
-direction, language, failing and aborting sources, pauses, line breaks and long paragraphs.
+direction, language, failing and aborting sources, pauses, line breaks, long paragraphs by both
+rules of `LongBlocks`, and chapters.
 
 ## Paperust dependencies
 

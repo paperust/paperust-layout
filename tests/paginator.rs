@@ -6,7 +6,10 @@ use paperust_doc::{
     Align, Block, Direction, Event, EventSource, InlineStyle, Located, MAX_RUN_BYTES, Progress, Role, SourcePos,
 };
 use paperust_fonts::Style;
-use paperust_layout::{BlockStyle, ContentParser, Page, PageElement, Paginated, RenderConfig, TextMeasure};
+use paperust_layout::{
+    BlockStyle, ContentParser, LongBlocks, MAX_SECTIONS, Page, PageElement, Paginated, RenderConfig, Section,
+    TextMeasure,
+};
 
 /// Every character 8 pixels wide, lines 20 pixels apart.
 struct Monospace;
@@ -33,6 +36,8 @@ enum Owned {
     BlockStart(Block),
     Run(String, InlineStyle),
     LineBreak,
+    SoftBreak,
+    Chapter(String),
     PageBreak,
     BlockEnd,
 }
@@ -66,6 +71,8 @@ impl EventSource for Script {
             Owned::BlockStart(block) => Event::BlockStart(*block),
             Owned::Run(text, style) => Event::Run { text: text.as_bytes(), style: *style, glue: false },
             Owned::LineBreak => Event::LineBreak,
+            Owned::SoftBreak => Event::SoftBreak,
+            Owned::Chapter(title) => Event::Chapter(title),
             Owned::PageBreak => Event::PageBreak,
             Owned::BlockEnd => Event::BlockEnd,
         };
@@ -364,4 +371,133 @@ fn a_line_break_starts_a_new_line_of_the_block_without_spacing() {
     let pages = paginate(events, config(), 0);
     // A break outside a block does nothing; the paragraph spacing comes after the block only.
     assert_eq!(lines(&pages), ["0: one two", "20: three", "60: four", "--"]);
+}
+
+/// A paragraph of `lines` source lines of ten words, with a soft break after each line.
+fn lined_paragraph(lines: usize) -> Vec<Owned> {
+    let mut events = vec![Owned::BlockStart(Block::PARAGRAPH)];
+    for line in 0..lines {
+        events.push(Owned::Run(format!("w{line} ").repeat(10), InlineStyle::REGULAR));
+        events.push(Owned::SoftBreak);
+    }
+    events.push(Owned::BlockEnd);
+    events
+}
+
+/// Lays out a script with a rule for long blocks, in batches of `batch` pages.
+fn paginate_long(events: Vec<Owned>, rule: LongBlocks, config: RenderConfig, batch: u32) -> (Vec<Page>, Vec<Section>) {
+    let mut parser = Paginated::new(Script::new(events), config).with_long_blocks(rule);
+    let mut pages = Vec::new();
+    while parser.has_more_content() {
+        assert!(parser.parse_pages(&Monospace, &mut |page| pages.push(page), batch, &mut || false));
+    }
+    let sections = parser.sections().to_vec();
+    (pages, sections)
+}
+
+fn indented_lines(pages: &[Page]) -> usize {
+    pages
+        .iter()
+        .flat_map(Page::lines)
+        .filter(|(line, ..)| line.words.first().is_some_and(|word| word.text.starts_with("\u{2003}".as_bytes())))
+        .count()
+}
+
+#[test]
+fn a_long_block_keeps_its_last_line_at_soft_breaks_and_is_not_cut() {
+    let config = RenderConfig { indent_level: 2, ..config() };
+    let (whole, _) = paginate_long(lined_paragraph(130), LongBlocks::KeepLastLine, config.clone(), 0);
+    for batch in [1, 2, 5] {
+        assert_eq!(paginate_long(lined_paragraph(130), LongBlocks::KeepLastLine, config.clone(), batch).0, whole);
+    }
+    // One block: indented once, every word placed once and in order.
+    assert_eq!(indented_lines(&whole), 1);
+    let words: Vec<String> = whole
+        .iter()
+        .flat_map(Page::lines)
+        .flat_map(|(line, ..)| {
+            line.words.iter().map(|word| String::from_utf8_lossy(&word.text).trim_start().to_string())
+        })
+        .collect();
+    let expected: Vec<String> = (0..130).flat_map(|line| vec![format!("w{line}"); 10]).collect();
+    assert_eq!(words, expected);
+    // The source indices go on through the whole block.
+    let last = whole.iter().flat_map(Page::lines).last().map(|(line, ..)| line.source_last);
+    assert_eq!(last, Some(1299));
+    // Plain text's rule cuts the block into pieces of 512 words, each indented, and ignores
+    // the soft breaks.
+    let (cut, _) = paginate_long(lined_paragraph(130), LongBlocks::Cut, config.clone(), 0);
+    assert_eq!(indented_lines(&cut), 3);
+    let without_breaks: Vec<Owned> =
+        lined_paragraph(130).into_iter().filter(|event| !matches!(event, Owned::SoftBreak)).collect();
+    assert_eq!(paginate_long(without_breaks, LongBlocks::Cut, config, 0).0, cut);
+}
+
+#[test]
+fn a_long_block_takes_every_word_until_a_soft_break() {
+    // 700 words in one source line: laid out in windows of 512 words only at the soft break.
+    let mut events = vec![Owned::BlockStart(Block::PARAGRAPH)];
+    events.extend(runs(&"word ".repeat(700), InlineStyle::REGULAR));
+    events.extend([Owned::SoftBreak, Owned::Run("end".into(), InlineStyle::REGULAR), Owned::BlockEnd]);
+    let (whole, _) = paginate_long(events.clone(), LongBlocks::KeepLastLine, config(), 0);
+    assert_eq!(paginate_long(events, LongBlocks::KeepLastLine, config(), 1).0, whole);
+    let all: Vec<_> = whole.iter().flat_map(Page::lines).collect();
+    // The first window of 512 words ends its line; the last line holds the word after the break.
+    let first_window_end = all.iter().position(|(line, ..)| line.source_last == 511).unwrap();
+    assert_eq!(all[first_window_end + 1].0.source_first, 512);
+    assert_eq!(all.last().map(|(line, ..)| line.source_last), Some(700));
+}
+
+#[test]
+fn chapters_get_the_page_of_the_first_line_of_their_block() {
+    let heading = Block { role: Role::Heading(1), align: Align::Center };
+    let mut events = vec![Owned::Chapter("outside a block".into())];
+    events.extend(paragraph(&"lorem ipsum ".repeat(30)));
+    // Announced before the block's lines are laid out.
+    events.extend([
+        Owned::BlockStart(heading),
+        Owned::Run("One".into(), InlineStyle::BOLD),
+        Owned::Chapter("One".into()),
+    ]);
+    events.push(Owned::BlockEnd);
+    events.extend(paragraph(&"dolor sit ".repeat(40)));
+    // Announced after a line break laid out its first line.
+    events.extend([
+        Owned::BlockStart(heading),
+        Owned::Run("Two".into(), InlineStyle::BOLD),
+        Owned::LineBreak,
+        Owned::Run("and more".into(), InlineStyle::BOLD),
+        Owned::Chapter("Two and more".into()),
+        Owned::BlockEnd,
+    ]);
+    // A block without lines starts no chapter, nor does the block after it.
+    events.extend([Owned::BlockStart(heading), Owned::Chapter("empty".into()), Owned::BlockEnd]);
+    events.extend(paragraph("last"));
+    let (pages, sections) = paginate_long(events.clone(), LongBlocks::Cut, config(), 0);
+    let page_of = |text: &str| {
+        pages.iter().position(|page| page.lines().any(|(line, ..)| line.words[0].text.starts_with(text.as_bytes())))
+    };
+    let expected = [("One", page_of("One")), ("Two and more", page_of("Two"))]
+        .map(|(title, page)| Section { page: page.unwrap() as u32, title: title.into() });
+    assert_eq!(sections, expected);
+    assert!(expected[0].page > 0 && expected[1].page > expected[0].page);
+    for batch in [1, 2] {
+        assert_eq!(paginate_long(events.clone(), LongBlocks::Cut, config(), batch).1, expected, "batches of {batch}");
+    }
+}
+
+#[test]
+fn the_number_of_chapters_is_capped() {
+    let mut events = Vec::new();
+    for chapter in 0..MAX_SECTIONS + 10 {
+        events.extend([
+            Owned::BlockStart(Block::PARAGRAPH),
+            Owned::Run(format!("c{chapter}"), InlineStyle::REGULAR),
+            Owned::Chapter(format!("c{chapter}")),
+            Owned::BlockEnd,
+        ]);
+    }
+    let (_, sections) = paginate_long(events, LongBlocks::Cut, config(), 50);
+    assert_eq!(sections.len(), MAX_SECTIONS);
+    assert_eq!(sections.last().map(|section| section.title.as_str()), Some("c999"));
 }
