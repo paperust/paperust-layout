@@ -513,10 +513,14 @@ impl ParsedText {
                 as i32;
         let spare_space = page_width - width_sum;
         let is_last_line = break_index == breaks.len() - 1;
-        let spacing = if self.style == BlockStyle::Justified && !is_last_line && gap_count >= 1 {
-            spare_space / gap_count
-        } else {
-            space_width
+        let justified = self.style == BlockStyle::Justified && !is_last_line && gap_count >= 1;
+        let spacing = if justified { spare_space / gap_count } else { space_width };
+        // The pixels the division left over, one more to each of that many gaps, spread evenly.
+        let leftover = if justified && self.typesetting.spread_leftover { (spare_space % gap_count).max(0) } else { 0 };
+        let mut gaps_before = 0;
+        let mut next_gap = || {
+            gaps_before += 1;
+            spacing + leftover * gaps_before / gap_count - leftover * (gaps_before - 1) / gap_count
         };
 
         // Right-to-left text defaults to right alignment.
@@ -525,7 +529,15 @@ impl ParsedText {
         let line: Vec<Word> = self.words.drain(..word_count).collect();
         let span = line[0].pos()..=line[word_count - 1].pos();
         let attaches: Vec<bool> = line.iter().map(|word| is_attaching_punctuation(&word.text)).collect();
-        let gap_after = |index: usize| if index + 1 < word_count && attaches[index + 1] { 0 } else { spacing };
+        let mut gap_after = |index: usize| {
+            if index + 1 >= word_count {
+                spacing
+            } else if attaches[index + 1] {
+                0
+            } else {
+                next_gap()
+            }
+        };
 
         let mut words = Vec::with_capacity(word_count);
         if self.rtl {
@@ -768,6 +780,22 @@ mod tests {
         // First line: 60 px of words, one gap gets the remaining 40 px.
         assert_eq!(lines[0].words.iter().map(|word| word.x).collect::<Vec<_>>(), [0, 70]);
         assert_eq!(lines[1].words.iter().map(|word| word.x).collect::<Vec<_>>(), [0, 40]);
+    }
+
+    /// The pixels left over when the spare width is divided among the gaps go one each to that
+    /// many gaps, spread along the line, so that the last word ends at the edge.
+    #[test]
+    fn justified_lines_spread_the_leftover_pixels() {
+        let positions = |typesetting, width| {
+            let mut block = block(BlockStyle::Justified, "a b c d e").with_typesetting(typesetting);
+            layout(&mut block, width, &Hyphenator::new(), true)[0].words.iter().map(|word| word.x).collect::<Vec<_>>()
+        };
+        // 73 px: "a b c d" is 40 px of words, 33 px for three gaps: 11 each, nothing left over.
+        assert_eq!(positions(Typesetting::CURRENT, 73), [0, 21, 42, 63]);
+        // 75 px: 35 px for three gaps, 11 each and 2 left over, for the second and the third.
+        assert_eq!(positions(Typesetting::CURRENT, 75), [0, 21, 43, 65]);
+        // Version 2 dropped them: the last word ends 2 px short of the edge.
+        assert_eq!(positions(Typesetting::VERSION_2, 75), [0, 21, 42, 63]);
     }
 
     #[test]
