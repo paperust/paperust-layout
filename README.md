@@ -37,7 +37,8 @@ keep the pages of a book on the SD card (its own page cache).
   the image sink of the source gave them), and a page limit per batch after which it continues
   exactly where it stopped. The work of an event is a short queue of steps, so it never
   keeps borrowed event text and the batch size does not change the pages. A failing source stops
-  the batch, and `last_error` keeps its error until the next one. Where the formats differ, the
+  the batch, and `last_error` keeps its error until the next one (a source stopped by
+  `should_abort` leaves none). Where the formats differ, the
   paginator has an option, so that each keeps its pages: `LongBlocks` says how a block of more
   than 512 words is laid out (`Cut`, plain text: in pieces that indent again; `KeepLastLine`,
   Markdown: by its complete lines at each `SoftBreak`, the last line waiting for more words;
