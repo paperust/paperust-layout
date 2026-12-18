@@ -29,7 +29,7 @@ use paperust_doc::{
 use paperust_fonts::Style;
 use paperust_hyphen::Hyphenator;
 
-use crate::config::RenderConfig;
+use crate::config::LayoutSettings;
 use crate::content::{ContentParser, MAX_SECTIONS, Section, push_title_word};
 use crate::measure::TextMeasure;
 use crate::page::{BlockStyle, Page, PageElement, TextLine};
@@ -444,7 +444,7 @@ impl Anchors {
 /// Lays out the events of a document into pages, a batch at a time.
 ///
 /// What it does with each event:
-/// - `Language`: with hyphenation on in the [`RenderConfig`], the patterns of that language
+/// - `Language`: with hyphenation on in the [`LayoutSettings`], the patterns of that language
 ///   hyphenate the words laid out from then on.
 /// - `Direction`: right-to-left (or back) for the open block and the blocks after it.
 /// - `BlockStart`: opens a block; a block still open is closed first. Alignment
@@ -487,7 +487,7 @@ impl Anchors {
 /// These are the rules of the parsers this paginator replaced (plain text, Markdown, FB2, HTML),
 /// kept so that their pages stay the same; see `docs/DOC_IR.md` of the paperust repository.
 pub struct Paginator {
-    config: RenderConfig,
+    settings: LayoutSettings,
     hyphenator: Hyphenator,
     rtl: bool,
     /// The HTML rules ([`Paginator::with_html_blocks`]).
@@ -539,9 +539,9 @@ pub struct Paginator {
 }
 
 impl Paginator {
-    pub fn new(config: RenderConfig) -> Self {
+    pub fn new(settings: LayoutSettings) -> Self {
         Self {
-            config,
+            settings,
             hyphenator: Hyphenator::new(),
             rtl: false,
             html: false,
@@ -635,9 +635,9 @@ impl Paginator {
         if self.finished && self.html { done.max(self.part.saturating_add(1)) } else { done }
     }
 
-    /// The configuration the pages are laid out for.
-    pub fn config(&self) -> &RenderConfig {
-        &self.config
+    /// The settings the pages are laid out by.
+    pub fn settings(&self) -> &LayoutSettings {
+        &self.settings
     }
 
     /// The pages emitted so far.
@@ -699,8 +699,8 @@ impl Paginator {
             max_pages,
             created: 0,
             total: self.pages,
-            line_height: self.config.line_height(measure.line_height()),
-            viewport_height: i32::from(self.config.viewport_height),
+            line_height: self.settings.line_height(measure.line_height()),
+            viewport_height: i32::from(self.settings.viewport_height),
         };
         let (mut events, mut soft_breaks) = (0u32, 0u32);
         let ok = loop {
@@ -756,7 +756,7 @@ impl Paginator {
         }
         match event {
             Event::Language(tag) => {
-                if self.config.hyphenation {
+                if self.settings.hyphenation {
                     self.hyphenator = Hyphenator::for_language(tag);
                 }
             }
@@ -923,7 +923,7 @@ impl Paginator {
 
     fn block_style(&self, align: Align) -> BlockStyle {
         match align {
-            Align::Default => self.config.paragraph_alignment,
+            Align::Default => self.settings.paragraph_alignment,
             Align::Left => BlockStyle::Left,
             Align::Center => BlockStyle::Center,
             Align::Right => BlockStyle::Right,
@@ -932,7 +932,7 @@ impl Paginator {
     }
 
     fn new_block(&self, block: Block) -> ParsedText {
-        ParsedText::new(self.block_style(block.align), self.config.indent_level, self.config.hyphenation, self.rtl)
+        ParsedText::new(self.block_style(block.align), self.settings.indent_level, self.settings.hyphenation, self.rtl)
     }
 
     /// Runs the queued steps until the queue is empty or the batch has to stop.
@@ -1016,7 +1016,7 @@ impl Paginator {
                         // The space above the block comes once, before its first line laid out.
                         self.sheet.y += i32::from(std::mem::take(&mut insets.top));
                     }
-                    let viewport_width = self.config.viewport_width;
+                    let viewport_width = self.settings.viewport_width;
                     let inset = u32::from(insets.left) + u32::from(insets.right);
                     let width = u16::try_from(inset).ok().and_then(|inset| viewport_width.checked_sub(inset));
                     let hyphenator = self.hyphenator;
@@ -1093,7 +1093,7 @@ impl Paginator {
                         self.mark = MARK;
                     }
                 }
-                Step::Spacing => self.sheet.y += self.config.paragraph_spacing(batch.line_height),
+                Step::Spacing => self.sheet.y += self.settings.paragraph_spacing(batch.line_height),
                 Step::Gap => self.sheet.y += batch.line_height,
                 Step::Picture => {
                     let (width, height) = self.picture_size;
@@ -1163,7 +1163,7 @@ impl Paginator {
         if ((tall && sheet.y > 0) || sheet.y + height > batch.viewport_height) && !batch.complete_page(sheet) {
             return false;
         }
-        let x = ((i32::from(self.config.viewport_width) - i32::from(image.width)) / 2).max(0);
+        let x = ((i32::from(self.settings.viewport_width) - i32::from(image.width)) / 2).max(0);
         let mut y = self.sheet.y;
         if tall && y == 0 && height < batch.viewport_height {
             y = (batch.viewport_height - height) / 2;
@@ -1198,8 +1198,8 @@ pub struct Paginated<S> {
 }
 
 impl<S: EventSource> Paginated<S> {
-    pub fn new(source: S, config: RenderConfig) -> Self {
-        Self { source, paginator: Paginator::new(config) }
+    pub fn new(source: S, settings: LayoutSettings) -> Self {
+        Self { source, paginator: Paginator::new(settings) }
     }
 
     /// Lays out blocks longer than [`MAX_WORDS_PER_BLOCK`] words by `rule`.

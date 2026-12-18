@@ -13,7 +13,7 @@ mod page;
 mod paginator;
 mod parsed_text;
 
-pub use config::{LAYOUT_VERSION, RenderConfig};
+pub use config::{LAYOUT_VERSION, LayoutSettings};
 pub use content::{ContentParser, MAX_SECTION_TITLE_BYTES, MAX_SECTIONS, Section};
 pub use measure::{FontMeasure, TextMeasure};
 pub use page::{BlockStyle, LineWord, Page, PageElement, TextLine};
