@@ -34,19 +34,24 @@ pub struct Typesetting {
     /// piece marks it, as in version 2, so that a word of the content that ends with a soft
     /// hyphen is joined to the word after it.
     pub hyphen_flag: bool,
+    /// A justified line spreads the pixels that the width of the line left over after dividing
+    /// it among its gaps, one to each of that many gaps evenly along the line, so that its last
+    /// word ends at the right edge. Off, they are dropped, as in version 2: the last word ends up
+    /// to a pixel per gap short of the edge.
+    pub spread_leftover: bool,
 }
 
 impl Typesetting {
     /// Every rule on: the pages of the current version.
-    pub const CURRENT: Self = Self { hyphen_flag: true };
+    pub const CURRENT: Self = Self { hyphen_flag: true, spread_leftover: true };
 
     /// Every rule off: the pages of version 2.
-    pub const VERSION_2: Self = Self { hyphen_flag: false };
+    pub const VERSION_2: Self = Self { hyphen_flag: false, spread_leftover: false };
 
     /// The rules as bits, in a fixed order, for a cache key.
     pub fn bits(&self) -> u32 {
-        let Self { hyphen_flag } = *self;
-        u32::from(hyphen_flag)
+        let Self { hyphen_flag, spread_leftover } = *self;
+        u32::from(hyphen_flag) | u32::from(spread_leftover) << 1
     }
 }
 
