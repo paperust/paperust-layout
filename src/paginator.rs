@@ -21,7 +21,6 @@
 //! ([`Paginator::anchor_page`]).
 
 use std::cell::Cell;
-use std::collections::VecDeque;
 use std::io;
 
 use paperust_doc::{
@@ -230,7 +229,8 @@ struct Placing<'a, 'b> {
 #[derive(Default)]
 struct Overflow {
     enabled: bool,
-    lines: VecDeque<TextLine>,
+    /// Last to first: the next line to place is the last.
+    lines: Vec<TextLine>,
     /// The line breaking that gave them ran to its end: what the block holds is its last line,
     /// left for the words that follow.
     complete: bool,
@@ -250,9 +250,9 @@ fn drain(
 ) -> Drained {
     let Placing { sheet, batch, x, first_page, mut anchors } = placing;
     let within_limit = Cell::new(true);
-    let mut place = |line: TextLine, overflow: &mut VecDeque<TextLine>| {
+    let mut place = |line: TextLine, overflow: &mut Vec<TextLine>| {
         if !within_limit.get() {
-            overflow.push_back(line);
+            overflow.push(line);
             return;
         }
         let (first, last) = (line.source_first, line.source_last);
@@ -266,15 +266,15 @@ fn drain(
     };
     if !overflow.lines.is_empty() {
         while within_limit.get()
-            && let Some(line) = overflow.lines.pop_front()
+            && let Some(line) = overflow.lines.pop()
         {
-            place(line, &mut VecDeque::new());
+            place(line, &mut Vec::new());
         }
         if !within_limit.get() && !overflow.lines.is_empty() {
             return Drained::Full;
         }
         // The lines of a long block are many; their queue is not kept for the next.
-        overflow.lines = VecDeque::new();
+        overflow.lines = Vec::new();
         if overflow.complete {
             return if within_limit.get() { Drained::Done } else { Drained::Full };
         }
@@ -289,6 +289,7 @@ fn drain(
             !(past_limit || within_limit.get()) || should_abort()
         });
     overflow.complete = completed;
+    overflow.lines.reverse();
     match (within_limit.get(), completed) {
         (false, _) => Drained::Full,
         (true, true) => Drained::Done,
@@ -334,7 +335,8 @@ pub enum LongBlocks {
 /// An anchor that waits for the page of what follows it ([`Event::Anchor`]).
 struct PendingAnchor {
     spine: u16,
-    id: Box<str>,
+    /// The [`id_hash`] of its id.
+    id: u64,
     /// The source index (`ParsedText::source_word_count`) of the first word after the anchor,
     /// once that word is in the block.
     word: Option<u32>,
@@ -342,11 +344,18 @@ struct PendingAnchor {
     fallback: u32,
 }
 
+/// An anchor id as it is kept: its 64-bit FNV-1a hash. Ids are compared within one file of the
+/// book, where a collision of two that something refers to is not to be expected.
+fn id_hash(id: &str) -> u64 {
+    id.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3))
+}
+
 /// Anchors and parts ([`Paginator::anchor_page`], [`Paginator::part_start`]).
 #[derive(Default)]
 struct Anchors {
-    /// Anchors with their pages: the spine of their position, their id, their page.
-    bound: Vec<(u16, Box<str>, u32)>,
+    /// Anchors with their pages: the spine of their position, the [`id_hash`] of their id, their
+    /// page.
+    bound: Vec<(u16, u64, u32)>,
     pending: Vec<PendingAnchor>,
     /// The first page of each part reached so far, by spine ([`Paginator::with_html_blocks`]).
     part_starts: Vec<u32>,
@@ -356,14 +365,21 @@ struct Anchors {
 
 impl Anchors {
     fn page(&self, spine: u16, id: &str) -> Option<u32> {
-        self.bound.iter().find(|(at, bound, _)| *at == spine && **bound == *id).map(|(.., page)| *page)
+        self.page_of(spine, id_hash(id))
+    }
+
+    fn page_of(&self, spine: u16, id: u64) -> Option<u32> {
+        self.bound.iter().find(|(at, bound, _)| *at == spine && *bound == id).map(|(.., page)| *page)
     }
 
     /// An anchor comes while `page` is being filled.
     fn defer(&mut self, spine: u16, id: &str, page: u32) {
-        if id.is_empty()
-            || self.page(spine, id).is_some()
-            || self.pending.iter().any(|pending| pending.spine == spine && *pending.id == *id)
+        if id.is_empty() {
+            return;
+        }
+        let id = id_hash(id);
+        if self.page_of(spine, id).is_some()
+            || self.pending.iter().any(|pending| pending.spine == spine && pending.id == id)
         {
             return;
         }
@@ -372,7 +388,7 @@ impl Anchors {
                 self.bound.push((pending.spine, pending.id, pending.fallback));
             }
         }
-        self.pending.push(PendingAnchor { spine, id: id.into(), word: None, fallback: page });
+        self.pending.push(PendingAnchor { spine, id, word: None, fallback: page });
     }
 
     /// The word with source index `source` is about to join the block: it is what follows every
@@ -383,37 +399,34 @@ impl Anchors {
         }
     }
 
+    /// Binds the anchors waiting for which `takes` holds to `page`.
+    fn bind_where(&mut self, page: u32, takes: impl Fn(&PendingAnchor) -> bool) {
+        let bound = &mut self.bound;
+        self.pending.retain(|pending| {
+            let taken = takes(pending);
+            if taken {
+                bound.push((pending.spine, pending.id, page));
+            }
+            !taken
+        });
+    }
+
     /// Binds the anchors whose first word is in a line of these source indexes on `page`.
     fn bind_line(&mut self, words: std::ops::RangeInclusive<u32>, page: u32) {
-        if self.pending.is_empty() {
-            return;
+        if !self.pending.is_empty() {
+            self.bind_where(page, |pending| pending.word.is_some_and(|word| words.contains(&word)));
         }
-        let bound = &mut self.bound;
-        self.pending.retain_mut(|pending| match pending.word {
-            Some(word) if words.contains(&word) => {
-                bound.push((pending.spine, std::mem::take(&mut pending.id), page));
-                false
-            }
-            _ => true,
-        });
     }
 
     /// A picture is placed on `page`: the anchors waiting without a word take it.
     fn bind_picture(&mut self, page: u32) {
-        let bound = &mut self.bound;
-        self.pending.retain_mut(|pending| {
-            if pending.word.is_none() {
-                bound.push((pending.spine, std::mem::take(&mut pending.id), page));
-            }
-            pending.word.is_some()
-        });
+        self.bind_where(page, |pending| pending.word.is_none());
     }
 
     /// A part ends on `page`: every anchor still waiting takes it.
     fn bind_all(&mut self, page: u32) {
-        for pending in std::mem::take(&mut self.pending) {
-            self.bound.push((pending.spine, pending.id, page));
-        }
+        self.bind_where(page, |_| true);
+        self.pending = Vec::new();
         // Kept for the rest of the book: no room to spare.
         self.bound.shrink_to_fit();
     }
@@ -506,6 +519,8 @@ pub struct Paginator {
     chapter_start: bool,
     /// The words of runs name the last chapter ([`Event::TitleStart`]).
     naming: bool,
+    /// The last `Chapter` was past [`MAX_SECTIONS`]: the title that follows names nothing.
+    chapter_dropped: bool,
     /// Pages emitted since the start of the document.
     pages: u32,
     /// The page of the first line of the open block, once it has one.
@@ -547,6 +562,7 @@ impl Paginator {
             image_names: None,
             chapter_start: false,
             naming: false,
+            chapter_dropped: false,
             pages: 0,
             block_page: None,
             chapter: None,
@@ -811,16 +827,20 @@ impl Paginator {
                 if self.open.is_some() {
                     match self.block_page {
                         Some(page) => {
-                            self.add_section(page, title.to_string());
+                            // A chapter past the cap is not named either.
+                            self.chapter_dropped = !self.add_section(page, title.to_string());
+                            self.naming &= !self.chapter_dropped;
                         }
-                        None => self.chapter = Some(title.to_string()),
+                        None => (self.chapter, self.chapter_dropped) = (Some(title.to_string()), false),
                     }
                 }
             }
-            Event::ChapterStart => self.chapter_start = true,
+            Event::ChapterStart => (self.chapter_start, self.chapter_dropped) = (true, false),
             Event::TitleStart => {
                 self.naming = match &self.chapter {
                     Some(waiting) => waiting.is_empty(),
+                    // The words of a chapter past the cap name no other.
+                    None if std::mem::take(&mut self.chapter_dropped) => false,
                     None => self.sections.last().is_some_and(|section| section.title.is_empty()),
                 }
             }
