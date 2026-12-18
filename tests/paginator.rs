@@ -2,7 +2,9 @@
 
 use std::io;
 
-use paperust_doc::{Align, Block, Direction, Event, EventSource, InlineStyle, Located, Progress, Role, SourcePos};
+use paperust_doc::{
+    Align, Block, Direction, Event, EventSource, InlineStyle, Located, MAX_RUN_BYTES, Progress, Role, SourcePos,
+};
 use paperust_fonts::Style;
 use paperust_layout::{BlockStyle, ContentParser, Page, PageElement, Paginated, RenderConfig, TextMeasure};
 
@@ -30,6 +32,7 @@ enum Owned {
     Direction(Direction),
     BlockStart(Block),
     Run(String, InlineStyle),
+    LineBreak,
     PageBreak,
     BlockEnd,
 }
@@ -61,7 +64,8 @@ impl EventSource for Script {
             Owned::Language(tag) => Event::Language(tag),
             Owned::Direction(direction) => Event::Direction(*direction),
             Owned::BlockStart(block) => Event::BlockStart(*block),
-            Owned::Run(text, style) => Event::Run { text: text.as_bytes(), style: *style },
+            Owned::Run(text, style) => Event::Run { text: text.as_bytes(), style: *style, glue: false },
+            Owned::LineBreak => Event::LineBreak,
             Owned::PageBreak => Event::PageBreak,
             Owned::BlockEnd => Event::BlockEnd,
         };
@@ -91,8 +95,23 @@ fn config() -> RenderConfig {
     }
 }
 
+/// Text as a source emits it: runs of at most `MAX_RUN_BYTES`, cut at spaces.
+fn runs(text: &str, style: InlineStyle) -> Vec<Owned> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let cut = if rest.len() <= MAX_RUN_BYTES { rest.len() } else { rest[..MAX_RUN_BYTES].rfind(' ').unwrap() + 1 };
+        out.push(Owned::Run(rest[..cut].into(), style));
+        rest = &rest[cut..];
+    }
+    out
+}
+
 fn paragraph(text: &str) -> Vec<Owned> {
-    vec![Owned::BlockStart(Block::PARAGRAPH), Owned::Run(text.into(), InlineStyle::REGULAR), Owned::BlockEnd]
+    let mut events = vec![Owned::BlockStart(Block::PARAGRAPH)];
+    events.extend(runs(text, InlineStyle::REGULAR));
+    events.push(Owned::BlockEnd);
+    events
 }
 
 /// Lays out a script in batches of `batch` pages.
@@ -279,6 +298,12 @@ fn a_failed_source_or_an_abort_stops_the_batch_and_the_next_one_goes_on() {
     }
     assert_eq!(failures, 1);
     assert_eq!(pages, whole);
+    // The error stays readable until the next batch.
+    let mut parser = Paginated::new(Script { fail_at: Some(3), ..Script::new(book()) }, config());
+    assert!(!parser.parse_pages(&Monospace, &mut |_| {}, 0, &mut || false));
+    assert_eq!(parser.last_error().map(ToString::to_string).as_deref(), Some("a read error"));
+    assert!(parser.parse_pages(&Monospace, &mut |_| {}, 1, &mut || false));
+    assert!(parser.last_error().is_none());
 
     let mut parser = Paginated::new(Script::new(book()), config());
     let mut pages = Vec::new();
@@ -321,4 +346,22 @@ fn a_long_paragraph_is_laid_out_in_pieces_that_indent_again() {
     // Pieces of 512, 512 and 76 words.
     assert_eq!(indented, 3);
     assert!(pages.iter().all(|page| page.elements.iter().all(|element| matches!(element, PageElement::Line { .. }))));
+}
+
+#[test]
+fn a_line_break_starts_a_new_line_of_the_block_without_spacing() {
+    let events = vec![
+        Owned::BlockStart(Block::PARAGRAPH),
+        Owned::Run("one two".into(), InlineStyle::REGULAR),
+        Owned::LineBreak,
+        Owned::Run("three".into(), InlineStyle::REGULAR),
+        Owned::BlockEnd,
+        Owned::LineBreak,
+        Owned::BlockStart(Block::PARAGRAPH),
+        Owned::Run("four".into(), InlineStyle::REGULAR),
+        Owned::BlockEnd,
+    ];
+    let pages = paginate(events, config(), 0);
+    // A break outside a block does nothing; the paragraph spacing comes after the block only.
+    assert_eq!(lines(&pages), ["0: one two", "20: three", "60: four", "--"]);
 }
