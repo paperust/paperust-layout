@@ -22,8 +22,10 @@ pub struct LayoutSettings {
 }
 
 /// Changes whenever this crate lays the same words out differently (other line breaks,
-/// positions or pages) or stores pages differently, so that a page cache keyed on it does not
-/// take pages laid out by an older version for current ones.
+/// positions or pages), gives the pages other starts in the source ([`crate::Page::start`]) or
+/// stores pages differently, so that a page cache keyed on it does not take pages laid out by an
+/// older version for current ones. Version 2 has the starts: they came with pages that did not
+/// change, and the page cache of the reader that stores them has a format version of its own.
 pub const LAYOUT_VERSION: u32 = 2;
 
 impl LayoutSettings {
