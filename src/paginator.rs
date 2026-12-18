@@ -15,18 +15,23 @@
 //!
 //! Formats differ in a few rules of the page filling; each such rule is an option of the
 //! paginator, set by the format that needs it, so that every format keeps its pages
-//! ([`LongBlocks`]). Pictures come as [`Event::Image`] with the handle an image sink gave them;
-//! [`Paginated::with_image_names`] names the file a page shows for a handle.
+//! ([`LongBlocks`], [`Paginator::with_html_blocks`]). Pictures come as [`Event::Image`] with the
+//! handle an image sink gave them; [`Paginated::with_image_names`] names the file a page shows for
+//! a handle. [`Event::Anchor`]s are bound to the pages of what follows them
+//! ([`Paginator::anchor_page`]).
 
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::io;
 
-use paperust_doc::{Align, Block, Direction, Event, EventSource, Image, ImageHandle, InlineStyle, MAX_RUN_BYTES};
+use paperust_doc::{
+    Align, Block, Direction, Event, EventSource, Image, ImageHandle, InlineStyle, Insets, MAX_RUN_BYTES, SourcePos,
+};
 use paperust_fonts::Style;
 use paperust_hyphen::Hyphenator;
 
 use crate::config::RenderConfig;
-use crate::content::{ContentParser, MAX_SECTIONS, Section};
+use crate::content::{ContentParser, MAX_SECTIONS, Section, push_title_word};
 use crate::measure::TextMeasure;
 use crate::page::{BlockStyle, Page, PageElement, TextLine};
 use crate::parsed_text::{LayoutContext, MAX_WORDS_PER_BLOCK, ParsedText};
@@ -47,11 +52,19 @@ const MAX_STEPS: usize = 8;
 /// The first [`Paginator::mark`]: a window's worth of words.
 const MARK: u32 = MAX_WORDS_PER_BLOCK as u32;
 
+/// Most anchors waiting at once for the page of what follows them, as in the HTML filler before
+/// the paginator; when one more comes, every waiting anchor takes the page on which it came.
+const MAX_PENDING_ANCHORS: usize = 32;
+
 /// One piece of the work of an event.
 #[derive(Debug, Clone, Copy)]
 enum Step {
-    /// Opens a block with this style: a fresh `ParsedText`.
-    Open(Block),
+    /// Opens the block of the last [`Event::BlockStart`] (`Paginator::opening`): a fresh
+    /// `ParsedText`.
+    Open,
+    /// Gives the open block, which has no words waiting, the style and insets of the last
+    /// [`Event::BlockStart`] ([`Paginator::with_html_blocks`]): its `ParsedText` goes on.
+    Restyle,
     /// Adds the words of the run to the open block, until the run ends or the block is full.
     Words,
     /// Adds the run to the open block as one word ([`Event::Marker`]).
@@ -72,8 +85,9 @@ enum Step {
     Picture,
     /// Closes the open block.
     Close,
-    /// Ends the page, if anything is on it, and starts the next line at its top; a chapter that
-    /// waits for the break ([`Event::ChapterStart`]) starts on the new page.
+    /// Ends the page, if anything is on it (with [`Paginator::with_html_blocks`] in any case),
+    /// and starts the next line at its top; a chapter that waits for the break
+    /// ([`Event::ChapterStart`]) starts on the new page.
     PageBreak,
     /// Emits the last page and ends the document.
     Finish,
@@ -168,12 +182,12 @@ struct Batch<'a> {
 impl Batch<'_> {
     /// Adds a line, starting a new page when the current one is full. Returns false when the
     /// page limit of this batch is reached; the line is then already on the next page.
-    fn add_line(&mut self, sheet: &mut Sheet, line: TextLine) -> bool {
+    fn add_line(&mut self, sheet: &mut Sheet, line: TextLine, x: i16) -> bool {
         let mut within_limit = true;
         if sheet.y + self.line_height > self.viewport_height {
             within_limit = self.complete_page(sheet);
         }
-        sheet.page.elements.push(PageElement::Line { line, x: 0, y: sheet.y as i16 });
+        sheet.page.elements.push(PageElement::Line { line, x, y: sheet.y as i16 });
         sheet.y += self.line_height;
         within_limit
     }
@@ -198,35 +212,83 @@ enum Drained {
     Aborted,
 }
 
-/// Lays out the words of `block`, its last line too if `include_last_line`. Lines go to the page
-/// until the page limit is reached; the line breaking then stops after the line that started the
+/// Where the lines of a block go: the page being filled, the batch, the horizontal position of
+/// the lines, and the page of the block's first line and the anchors to bind, which the lines set.
+struct Placing<'a, 'b> {
+    sheet: &'a mut Sheet,
+    batch: &'a mut Batch<'b>,
+    x: i16,
+    first_page: &'a mut Option<u32>,
+    anchors: Option<&'a mut Anchors>,
+}
+
+/// Lines of a block that its line breaking gave past the page limit, waiting for the next batch
+/// ([`Paginator::with_html_blocks`]). The line breaking of a block runs to its end, as it would
+/// without a limit, so that the lines do not depend on where a batch ended. Without it the line
+/// breaking stops at the limit and starts again on the words left in the next batch, as the
+/// fillers of plain text, Markdown and FB2 did.
+#[derive(Default)]
+struct Overflow {
+    enabled: bool,
+    lines: VecDeque<TextLine>,
+    /// The line breaking that gave them ran to its end: what the block holds is its last line,
+    /// left for the words that follow.
+    complete: bool,
+}
+
+/// Lays out the words of `block`, its last line too if `include_last_line`, after the lines that
+/// waited in `overflow`. Lines go to the page until the page limit is reached, and then into
+/// `overflow` if it is enabled; otherwise the line breaking stops after the line that started the
 /// next page. `first_page` gets the page of the first line placed, if it has none yet.
 fn drain(
     block: &mut ParsedText,
+    overflow: &mut Overflow,
     include_last_line: bool,
     context: &LayoutContext,
-    sheet: &mut Sheet,
-    batch: &mut Batch,
-    first_page: &mut Option<u32>,
+    placing: Placing,
     should_abort: &mut dyn FnMut() -> bool,
 ) -> Drained {
-    if block.is_empty() {
-        return Drained::Done;
-    }
+    let Placing { sheet, batch, x, first_page, mut anchors } = placing;
     let within_limit = Cell::new(true);
-    let completed = block.layout_and_extract_lines(
-        context,
-        &mut |line| {
-            if within_limit.get() {
-                if !batch.add_line(sheet, line) {
-                    within_limit.set(false);
-                }
-                first_page.get_or_insert(batch.total);
-            }
-        },
-        include_last_line,
-        &mut || !within_limit.get() || should_abort(),
-    );
+    let mut place = |line: TextLine, overflow: &mut VecDeque<TextLine>| {
+        if !within_limit.get() {
+            overflow.push_back(line);
+            return;
+        }
+        let (first, last) = (line.source_first, line.source_last);
+        if !batch.add_line(sheet, line, x) {
+            within_limit.set(false);
+        }
+        first_page.get_or_insert(batch.total);
+        if let Some(anchors) = anchors.as_deref_mut() {
+            anchors.bind_line(first..=last, batch.total);
+        }
+    };
+    if !overflow.lines.is_empty() {
+        while within_limit.get()
+            && let Some(line) = overflow.lines.pop_front()
+        {
+            place(line, &mut VecDeque::new());
+        }
+        if !within_limit.get() && !overflow.lines.is_empty() {
+            return Drained::Full;
+        }
+        // The lines of a long block are many; their queue is not kept for the next.
+        overflow.lines = VecDeque::new();
+        if overflow.complete {
+            return if within_limit.get() { Drained::Done } else { Drained::Full };
+        }
+    }
+    if block.is_empty() {
+        return if within_limit.get() { Drained::Done } else { Drained::Full };
+    }
+    let lines = &mut overflow.lines;
+    let past_limit = overflow.enabled;
+    let completed =
+        block.layout_and_extract_lines(context, &mut |line| place(line, lines), include_last_line, &mut || {
+            !(past_limit || within_limit.get()) || should_abort()
+        });
+    overflow.complete = completed;
     match (within_limit.get(), completed) {
         (false, _) => Drained::Full,
         (true, true) => Drained::Done,
@@ -263,6 +325,107 @@ pub enum LongBlocks {
     /// line alone is that long, so that the block never grows past the window of the line
     /// breaking (which would break the line there). [`Event::Marker`] words are not checked.
     MovingMark,
+    /// HTML: as [`LongBlocks::MovingMark`], but the mark is checked at an [`Event::SoftBreak`]
+    /// only, where the source says so (the HTML filler before the paginator checked it after a
+    /// word that white space ends and at the end of a text of the markup), not at every word.
+    MarkAtSoftBreak,
+}
+
+/// An anchor that waits for the page of what follows it ([`Event::Anchor`]).
+struct PendingAnchor {
+    spine: u16,
+    id: Box<str>,
+    /// The source index (`ParsedText::source_word_count`) of the first word after the anchor,
+    /// once that word is in the block.
+    word: Option<u32>,
+    /// The page on which the anchor came, for an anchor that waits too long.
+    fallback: u32,
+}
+
+/// Anchors and parts ([`Paginator::anchor_page`], [`Paginator::part_start`]).
+#[derive(Default)]
+struct Anchors {
+    /// Anchors with their pages: the spine of their position, their id, their page.
+    bound: Vec<(u16, Box<str>, u32)>,
+    pending: Vec<PendingAnchor>,
+    /// The first page of each part reached so far, by spine ([`Paginator::with_html_blocks`]).
+    part_starts: Vec<u32>,
+    /// The parts before this spine are laid out to their end.
+    parts_done: u16,
+}
+
+impl Anchors {
+    fn page(&self, spine: u16, id: &str) -> Option<u32> {
+        self.bound.iter().find(|(at, bound, _)| *at == spine && **bound == *id).map(|(.., page)| *page)
+    }
+
+    /// An anchor comes while `page` is being filled.
+    fn defer(&mut self, spine: u16, id: &str, page: u32) {
+        if id.is_empty()
+            || self.page(spine, id).is_some()
+            || self.pending.iter().any(|pending| pending.spine == spine && *pending.id == *id)
+        {
+            return;
+        }
+        if self.pending.len() >= MAX_PENDING_ANCHORS {
+            for pending in std::mem::take(&mut self.pending) {
+                self.bound.push((pending.spine, pending.id, pending.fallback));
+            }
+        }
+        self.pending.push(PendingAnchor { spine, id: id.into(), word: None, fallback: page });
+    }
+
+    /// The word with source index `source` is about to join the block: it is what follows every
+    /// anchor still waiting for a word.
+    fn note_word(&mut self, source: u32) {
+        for pending in &mut self.pending {
+            pending.word.get_or_insert(source);
+        }
+    }
+
+    /// Binds the anchors whose first word is in a line of these source indexes on `page`.
+    fn bind_line(&mut self, words: std::ops::RangeInclusive<u32>, page: u32) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let bound = &mut self.bound;
+        self.pending.retain_mut(|pending| match pending.word {
+            Some(word) if words.contains(&word) => {
+                bound.push((pending.spine, std::mem::take(&mut pending.id), page));
+                false
+            }
+            _ => true,
+        });
+    }
+
+    /// A picture is placed on `page`: the anchors waiting without a word take it.
+    fn bind_picture(&mut self, page: u32) {
+        let bound = &mut self.bound;
+        self.pending.retain_mut(|pending| {
+            if pending.word.is_none() {
+                bound.push((pending.spine, std::mem::take(&mut pending.id), page));
+            }
+            pending.word.is_some()
+        });
+    }
+
+    /// A part ends on `page`: every anchor still waiting takes it.
+    fn bind_all(&mut self, page: u32) {
+        for pending in std::mem::take(&mut self.pending) {
+            self.bound.push((pending.spine, pending.id, page));
+        }
+        // Kept for the rest of the book: no room to spare.
+        self.bound.shrink_to_fit();
+    }
+
+    /// An event of the part `spine` comes while `page` is being filled: the parts before it are
+    /// done, and it and every part skipped start there.
+    fn reach_part(&mut self, spine: u16, page: u32) {
+        while self.part_starts.len() <= usize::from(spine) {
+            self.part_starts.push(page);
+        }
+        self.parts_done = self.parts_done.max(spine);
+    }
 }
 
 /// Lays out the events of a document into pages, a batch at a time.
@@ -297,17 +460,30 @@ pub enum LongBlocks {
 ///   places the picture as the HTML and FB2 fillers did (`addImageToPage` of the C++ firmware):
 ///   centred; one taller than half the page on a page of its own, centred on it if it starts at
 ///   the top; one that does not fit below the text on the next page; a line of space below.
-/// - `Anchor`: ignored so far; no format that emits it is paginated here yet.
+/// - `Anchor`: binds the id, with the spine of its position, to the page of the next line whose
+///   words include the first word after it, or of the next picture placed if a picture comes
+///   first, or of the page that a page break or the end ends ([`Paginator::anchor_page`]). The
+///   first anchor of an id counts. When [`MAX_PENDING_ANCHORS`] anchors wait, one more binds
+///   them all to the pages on which they came.
+/// - `SpaceBelow`: the bottom inset of the open block from now on.
 ///
-/// These are the rules of the parsers this paginator replaced (plain text, Markdown, FB2), kept
-/// so that their pages stay the same; see `docs/DOC_IR.md` of the paperust repository.
+/// The insets of a block ([`paperust_doc::Insets`]) move its lines: `left` and `right` narrow
+/// them, `top` comes before the first line laid out, `bottom` after the last line when the block
+/// is laid out to its end; after that the block, if it goes on, has no insets.
+///
+/// These are the rules of the parsers this paginator replaced (plain text, Markdown, FB2, HTML),
+/// kept so that their pages stay the same; see `docs/DOC_IR.md` of the paperust repository.
 pub struct Paginator {
     config: RenderConfig,
     hyphenator: Hyphenator,
     rtl: bool,
+    /// The HTML rules ([`Paginator::with_html_blocks`]).
+    html: bool,
     sheet: Sheet,
-    /// The style of the open block.
+    /// The style of the open block, with the insets still to come.
     open: Option<Block>,
+    /// The block of the last `BlockStart`, until it opens ([`Step::Open`], [`Step::Restyle`]).
+    opening: Block,
     /// The words of the open block not on a page yet.
     block: Option<ParsedText>,
     /// The text of the last run, its words from `cursor` on not in the block yet, and its style.
@@ -337,6 +513,14 @@ pub struct Paginator {
     /// The title of the chapter the open block starts, until its first line is placed.
     chapter: Option<String>,
     sections: Vec<Section>,
+    /// Anchors and parts, once an anchor came or with the HTML rules.
+    anchors: Option<Box<Anchors>>,
+    /// The spine of the last event taken: the part a page break ends.
+    part: u16,
+    /// With the HTML rules: the part has events and its last page is not emitted yet.
+    part_open: bool,
+    /// Lines of the open block laid out past the page limit.
+    overflow: Overflow,
 }
 
 impl Paginator {
@@ -345,8 +529,10 @@ impl Paginator {
             config,
             hyphenator: Hyphenator::new(),
             rtl: false,
+            html: false,
             sheet: Sheet::default(),
             open: None,
+            opening: Block::PARAGRAPH,
             block: None,
             run: Vec::new(),
             cursor: 0,
@@ -365,7 +551,30 @@ impl Paginator {
             block_page: None,
             chapter: None,
             sections: Vec::new(),
+            anchors: None,
+            part: 0,
+            part_open: false,
+            overflow: Overflow::default(),
         }
+    }
+
+    /// The rules of HTML, as its filler before the paginator had them:
+    /// - a `BlockStart` while the open block has no words waiting gives that block the new style
+    ///   and insets instead of closing it: its first line is not indented again if it was, and
+    ///   its words go on counting (`TextLine::source_first`);
+    /// - an `Image` lays out the open block to its end, with the paragraph spacing, and the block
+    ///   goes on after the picture;
+    /// - a `PageBreak` ends a part of the book (an HTML document, a file of an EPUB book): its
+    ///   page is emitted even when it is empty, the anchors still waiting are bound to it, and
+    ///   [`Paginator::parts_done`] counts it. The end of the events ends the last part so too.
+    ///   The first event of each spine starts its part ([`Paginator::part_start`]);
+    /// - the line breaking of a block runs to its end when the page limit comes in the middle of
+    ///   it; the lines past the limit wait for the next batch, so that the pages do not depend on
+    ///   the batch size.
+    pub fn with_html_blocks(mut self) -> Self {
+        self.html = true;
+        self.overflow.enabled = true;
+        self
     }
 
     /// Lays out blocks longer than [`MAX_WORDS_PER_BLOCK`] words by `rule`.
@@ -385,6 +594,39 @@ impl Paginator {
     /// document.
     pub fn sections(&self) -> &[Section] {
         &self.sections
+    }
+
+    /// The page of the anchor `id` in the file `spine`, once it is known ([`Event::Anchor`]).
+    pub fn anchor_page(&self, spine: u16, id: &str) -> Option<u32> {
+        self.anchors.as_ref()?.page(spine, id)
+    }
+
+    /// The first page of the part `spine` ([`Paginator::with_html_blocks`]), once the paginator
+    /// reached it, or a part after it.
+    pub fn part_start(&self, spine: u16) -> Option<u32> {
+        // The first part starts the book; the record of parts is made when a second one comes.
+        if spine == 0 && self.html {
+            return Some(0);
+        }
+        self.anchors.as_ref()?.part_starts.get(usize::from(spine)).copied()
+    }
+
+    /// The parts before this spine are laid out to their end ([`Paginator::with_html_blocks`]):
+    /// their anchors are bound.
+    pub fn parts_done(&self) -> u16 {
+        let done = self.anchors.as_ref().map_or(0, |anchors| anchors.parts_done);
+        // The end of the events ends the part they were in.
+        if self.finished && self.html { done.max(self.part.saturating_add(1)) } else { done }
+    }
+
+    /// The configuration the pages are laid out for.
+    pub fn config(&self) -> &RenderConfig {
+        &self.config
+    }
+
+    /// The pages emitted so far.
+    pub fn page_count(&self) -> u32 {
+        self.pages
     }
 
     /// True once the last page is emitted.
@@ -475,7 +717,7 @@ impl Paginator {
                 }
                 Ok(Some(located)) => {
                     soft_breaks += u32::from(matches!(located.event, Event::SoftBreak));
-                    self.take(located.event, batch.total);
+                    self.take(located.event, located.pos, batch.total);
                 }
             }
         };
@@ -485,9 +727,16 @@ impl Paginator {
 
     /// Turns an event into steps, or applies it at once when it places nothing. `page` is the page
     /// being filled: the queue is empty when an event is taken.
-    fn take(&mut self, event: Event, page: u32) {
+    fn take(&mut self, event: Event, pos: SourcePos, page: u32) {
         if !matches!(event, Event::PageBreak) {
             self.start_waiting_chapter(page);
+        }
+        self.part = pos.spine;
+        if self.html {
+            self.part_open |= !matches!(event, Event::Language(_) | Event::PageBreak);
+            if pos.spine > 0 {
+                self.anchors.get_or_insert_default().reach_part(pos.spine, page);
+            }
         }
         match event {
             Event::Language(tag) => {
@@ -502,27 +751,38 @@ impl Paginator {
                 }
             }
             Event::BlockStart(block) => {
-                self.end_block();
-                self.steps.push_back(Step::Open(block));
+                self.opening = block;
+                if self.html && self.open.is_some() && self.block.as_ref().is_none_or(ParsedText::is_empty) {
+                    self.steps.push_back(Step::Restyle);
+                } else {
+                    self.end_block();
+                    self.steps.push_back(Step::Open);
+                }
             }
             // `glue` is not followed yet: words of mixed style are two words, as HTML lays
             // them out today.
             Event::Run { text, style, glue: _ } => {
                 debug_assert!(text.len() <= MAX_RUN_BYTES, "a run of {} bytes", text.len());
                 if self.open.is_none() {
-                    self.steps.push_back(Step::Open(Block::PARAGRAPH));
+                    self.opening = Block::PARAGRAPH;
+                    self.steps.push_back(Step::Open);
                 }
                 self.run.clear();
                 self.run.extend_from_slice(text);
                 self.cursor = 0;
                 self.run_style = font_style(style);
                 self.steps.push_back(Step::Words);
+                // The words name the chapter that waits for its first line, or the last one.
+                let title = match self.chapter.as_mut() {
+                    Some(waiting) => Some(waiting),
+                    None => self.sections.last_mut().map(|section| &mut section.title),
+                };
                 if self.naming
-                    && let Some(section) = self.sections.last_mut()
+                    && let Some(title) = title
                 {
                     let mut cursor = 0;
                     while let Some((start, end)) = next_word(text, cursor) {
-                        section.push_title_word(&text[start..end]);
+                        push_title_word(title, &text[start..end]);
                         cursor = end;
                     }
                 }
@@ -533,27 +793,43 @@ impl Paginator {
                 }
             }
             Event::SoftBreak => {
-                if self.long_blocks == LongBlocks::KeepLastLine
-                    && self.block.as_ref().is_some_and(|block| block.len() >= MAX_WORDS_PER_BLOCK)
-                {
+                let limit = match self.long_blocks {
+                    LongBlocks::KeepLastLine => MAX_WORDS_PER_BLOCK,
+                    LongBlocks::MarkAtSoftBreak => self.mark as usize,
+                    LongBlocks::Cut | LongBlocks::MovingMark => usize::MAX,
+                };
+                if self.block.as_ref().is_some_and(|block| block.len() >= limit) {
                     self.steps.push_back(Step::Keep);
+                }
+            }
+            Event::SpaceBelow(bottom) => {
+                if let Some(open) = self.open.as_mut() {
+                    open.insets.bottom = bottom;
                 }
             }
             Event::Chapter(title) => {
                 if self.open.is_some() {
                     match self.block_page {
-                        Some(page) => self.add_section(page, title.to_string()),
+                        Some(page) => {
+                            self.add_section(page, title.to_string());
+                        }
                         None => self.chapter = Some(title.to_string()),
                     }
                 }
             }
             Event::ChapterStart => self.chapter_start = true,
-            Event::TitleStart => self.naming = self.sections.last().is_some_and(|section| section.title.is_empty()),
+            Event::TitleStart => {
+                self.naming = match &self.chapter {
+                    Some(waiting) => waiting.is_empty(),
+                    None => self.sections.last().is_some_and(|section| section.title.is_empty()),
+                }
+            }
             Event::TitleEnd => self.naming = false,
             Event::Marker { text, style } => {
                 debug_assert!(text.len() <= MAX_RUN_BYTES, "a marker of {} bytes", text.len());
                 if self.open.is_none() {
-                    self.steps.push_back(Step::Open(Block::PARAGRAPH));
+                    self.opening = Block::PARAGRAPH;
+                    self.steps.push_back(Step::Open);
                 }
                 self.run.clear();
                 self.run.extend_from_slice(text);
@@ -566,13 +842,18 @@ impl Paginator {
                 self.steps.push_back(Step::Gap);
             }
             Event::Image(image) => {
-                self.break_block();
+                if !self.html {
+                    self.break_block();
+                } else if self.open.is_some() && self.block.as_ref().is_some_and(|block| !block.is_empty()) {
+                    // The paragraph before the picture ends; the block goes on after it.
+                    self.steps.extend([Step::Drain, Step::Spacing]);
+                }
                 (self.picture, self.picture_size) = (image.handle, (image.width, image.height));
                 self.steps.push_back(Step::Picture);
             }
             Event::PageBreak => self.steps.extend([Step::Drain, Step::PageBreak]),
             Event::BlockEnd => self.end_block(),
-            Event::Anchor(_) => {}
+            Event::Anchor(id) => self.anchors.get_or_insert_default().defer(pos.spine, id, page),
         }
     }
 
@@ -611,21 +892,27 @@ impl Paginator {
         self.steps.push_back(Step::Close);
     }
 
-    fn add_section(&mut self, page: u32, title: String) {
-        if self.sections.len() < MAX_SECTIONS {
+    /// Adds a chapter; false if there are [`MAX_SECTIONS`] already.
+    fn add_section(&mut self, page: u32, title: String) -> bool {
+        let room = self.sections.len() < MAX_SECTIONS;
+        if room {
             self.sections.push(Section { page, title });
         }
+        room
     }
 
-    fn new_block(&self, block: Block) -> ParsedText {
-        let style = match block.align {
+    fn block_style(&self, align: Align) -> BlockStyle {
+        match align {
             Align::Default => self.config.paragraph_alignment,
             Align::Left => BlockStyle::Left,
             Align::Center => BlockStyle::Center,
             Align::Right => BlockStyle::Right,
             Align::Justify => BlockStyle::Justified,
-        };
-        ParsedText::new(style, self.config.indent_level, self.config.hyphenation, self.rtl)
+        }
+    }
+
+    fn new_block(&self, block: Block) -> ParsedText {
+        ParsedText::new(self.block_style(block.align), self.config.indent_level, self.config.hyphenation, self.rtl)
     }
 
     /// Runs the queued steps until the queue is empty or the batch has to stop.
@@ -637,11 +924,22 @@ impl Paginator {
     ) -> Outcome {
         while let Some(step) = self.steps.pop_front() {
             match step {
-                Step::Open(block) => {
+                Step::Open => {
+                    let block = self.opening;
                     self.block = Some(self.new_block(block));
                     self.open = Some(block);
                     (self.block_page, self.chapter) = (None, None);
                     self.mark = MARK;
+                }
+                Step::Restyle => {
+                    let block = self.opening;
+                    let style = self.block_style(block.align);
+                    match self.block.as_mut() {
+                        Some(text) => text.set_style(style),
+                        None => self.block = Some(self.new_block(block)),
+                    }
+                    self.open = Some(block);
+                    (self.block_page, self.chapter) = (None, None);
                 }
                 Step::Words => {
                     let open = *self.open.get_or_insert(Block::PARAGRAPH);
@@ -656,6 +954,9 @@ impl Paginator {
                         } else {
                             self.run[start..end].to_vec()
                         };
+                        if let Some(anchors) = self.anchors.as_deref_mut() {
+                            anchors.note_word(block.source_word_count());
+                        }
                         block.add_word(word, self.run_style);
                         // A run is at most `MAX_RUN_BYTES` long.
                         self.cursor = u32::try_from(end).unwrap_or(u32::MAX);
@@ -681,37 +982,81 @@ impl Paginator {
                         self.block = Some(self.new_block(open));
                     }
                     if let Some(block) = self.block.as_mut() {
+                        if let Some(anchors) = self.anchors.as_deref_mut() {
+                            anchors.note_word(block.source_word_count());
+                        }
                         block.add_word(std::mem::take(&mut self.run), self.run_style);
                     }
                 }
                 Step::Drain | Step::Keep => {
                     let Some(block) = self.block.as_mut() else { continue };
+                    let had_words = !block.is_empty() || !self.overflow.lines.is_empty();
+                    let mut insets = self.open.map_or(Insets::ZERO, |open| open.insets);
+                    if had_words {
+                        // The space above the block comes once, before its first line laid out.
+                        self.sheet.y += i32::from(std::mem::take(&mut insets.top));
+                    }
+                    let viewport_width = self.config.viewport_width;
+                    let inset = u32::from(insets.left) + u32::from(insets.right);
+                    let width = u16::try_from(inset).ok().and_then(|inset| viewport_width.checked_sub(inset));
                     let hyphenator = self.hyphenator;
-                    let context =
-                        LayoutContext { measure, hyphenator: &hyphenator, viewport_width: self.config.viewport_width };
+                    let context = LayoutContext {
+                        measure,
+                        hyphenator: &hyphenator,
+                        // Insets wider than the page leave its width, as the HTML filler did.
+                        viewport_width: width.filter(|width| *width > 0).unwrap_or(viewport_width),
+                    };
                     let whole = matches!(step, Step::Drain);
-                    let drained =
-                        drain(block, whole, &context, &mut self.sheet, batch, &mut self.block_page, should_abort);
-                    let (left, waiting) = (!block.is_empty(), block.len());
+                    let placing = Placing {
+                        sheet: &mut self.sheet,
+                        batch,
+                        // The HTML filler kept the left inset in 16 bits.
+                        x: insets.left as i16,
+                        first_page: &mut self.block_page,
+                        anchors: self.anchors.as_deref_mut(),
+                    };
+                    let drained = drain(block, &mut self.overflow, whole, &context, placing, should_abort);
+                    let (left, waiting) = (!block.is_empty() || !self.overflow.lines.is_empty(), block.len());
+                    if whole && had_words && !left {
+                        // The space below the block; what goes on of it has no insets.
+                        self.sheet.y += i32::from(insets.bottom);
+                        insets = Insets::ZERO;
+                        self.mark = MARK;
+                    }
+                    if let Some(open) = self.open.as_mut() {
+                        open.insets = insets;
+                    }
                     if let Some(page) = self.block_page
                         && let Some(title) = self.chapter.take()
+                        && !self.add_section(page, title)
                     {
-                        self.add_section(page, title);
+                        // A chapter past the cap is not named either.
+                        self.naming = false;
+                    }
+                    // The block's line breaking ran to its end, and its lines are on pages.
+                    let done = if self.html {
+                        self.overflow.lines.is_empty() && (self.overflow.complete || !left)
+                    } else {
+                        !left
+                    };
+                    let laid_out =
+                        matches!(drained, Drained::Done) || (self.html && done && matches!(drained, Drained::Full));
+                    if laid_out
+                        && matches!(self.long_blocks, LongBlocks::MovingMark | LongBlocks::MarkAtSoftBreak)
+                        && !whole
+                    {
+                        // The last line waits; the next layout comes when the block has a
+                        // window's worth of words more, or the last line alone is that long.
+                        self.mark = if waiting >= MAX_WORDS_PER_BLOCK {
+                            u32::try_from(waiting).map_or(u32::MAX, |waiting| waiting.saturating_add(MARK))
+                        } else {
+                            MARK
+                        };
                     }
                     match drained {
-                        Drained::Done => {
-                            // The last line waits; the next layout comes when the block has a
-                            // window's worth of words more, or the last line alone is that long.
-                            if self.long_blocks == LongBlocks::MovingMark && !whole {
-                                self.mark = if waiting >= MAX_WORDS_PER_BLOCK {
-                                    u32::try_from(waiting).map_or(u32::MAX, |waiting| waiting.saturating_add(MARK))
-                                } else {
-                                    MARK
-                                };
-                            }
-                        }
+                        Drained::Done => {}
                         Drained::Full => {
-                            if left {
+                            if !done {
                                 self.steps.push_front(step);
                             }
                             return Outcome::Full;
@@ -748,7 +1093,14 @@ impl Paginator {
                     (self.block_page, self.chapter) = (None, None);
                 }
                 Step::PageBreak => {
-                    let within_limit = if self.sheet.page.elements.is_empty() {
+                    if self.html {
+                        // The end of a part: its last page, even an empty one.
+                        let anchors = self.anchors.get_or_insert_default();
+                        anchors.bind_all(batch.total);
+                        anchors.parts_done = anchors.parts_done.max(self.part.saturating_add(1));
+                        self.part_open = false;
+                    }
+                    let within_limit = if self.sheet.page.elements.is_empty() && !self.html {
                         self.sheet.y = 0;
                         true
                     } else {
@@ -760,7 +1112,12 @@ impl Paginator {
                     }
                 }
                 Step::Finish => {
-                    if !self.sheet.page.elements.is_empty() {
+                    if let Some(anchors) = self.anchors.as_mut() {
+                        anchors.bind_all(batch.total);
+                    }
+                    // The last part ends with its last page, even an empty one.
+                    if !self.sheet.page.elements.is_empty() || self.part_open {
+                        self.part_open = false;
                         (batch.on_page)(std::mem::take(&mut self.sheet.page));
                         batch.total += 1;
                     }
@@ -792,6 +1149,9 @@ impl Paginator {
             y = (batch.viewport_height - height) / 2;
         }
         let path = self.image_path(image.handle);
+        if let Some(anchors) = self.anchors.as_mut() {
+            anchors.bind_picture(batch.total);
+        }
         self.sheet.page.elements.push(PageElement::Image {
             path,
             x: x as i16,
@@ -834,9 +1194,25 @@ impl<S: EventSource> Paginated<S> {
         self
     }
 
+    /// The rules of HTML; see [`Paginator::with_html_blocks`].
+    pub fn with_html_blocks(mut self) -> Self {
+        self.paginator = self.paginator.with_html_blocks();
+        self
+    }
+
     /// The source.
     pub fn source(&self) -> &S {
         &self.source
+    }
+
+    /// The source, to change what it is given (not its place in the stream).
+    pub fn source_mut(&mut self) -> &mut S {
+        &mut self.source
+    }
+
+    /// The paginator, for what it learned of the document.
+    pub fn paginator(&self) -> &Paginator {
+        &self.paginator
     }
 
     /// The error of the source that stopped the last batch, if one did; an abort leaves none.
