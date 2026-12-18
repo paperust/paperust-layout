@@ -9,7 +9,7 @@ use paperust_doc::{
 use paperust_fonts::Style;
 use paperust_layout::{
     BlockStyle, ContentParser, LayoutSettings, LongBlocks, MAX_SECTIONS, Page, PageElement, Paginated, Section,
-    TextMeasure,
+    TextMeasure, Typesetting,
 };
 
 /// Every character 8 pixels wide, lines 20 pixels apart.
@@ -244,6 +244,7 @@ fn config() -> LayoutSettings {
         hyphenation: true,
         viewport_width: 160,
         viewport_height: 100,
+        typesetting: Typesetting::CURRENT,
     }
 }
 
