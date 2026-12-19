@@ -40,10 +40,9 @@ pub struct FontMeasure<'a> {
 }
 
 impl<'a> FontMeasure<'a> {
-    /// Measures with the shaping of version 3 and whole-pixel advances
-    /// ([`TextShaper::VERSION_3`]).
+    /// Measures as the current layout does ([`crate::Typesetting::CURRENT`]).
     pub fn new(family: &'a FontFamily<'a>) -> Self {
-        Self::with_shaper(family, TextShaper::VERSION_3)
+        Self::with_shaper(family, crate::Typesetting::CURRENT.shaper())
     }
 
     /// Measures with the shaping of version 3 and `spacing`.
@@ -98,7 +97,7 @@ mod tests {
         // The small reader face of the firmware (Roboto, 2 bits per pixel), copied for the tests.
         let regular = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/fonts/reader_small.epdfont"));
         let family = &FontFamily::new(EpdFont::parse(regular).unwrap());
-        let measure = FontMeasure::new(family);
+        let measure = FontMeasure::with_shaper(family, TextShaper::VERSION_3);
         let font = family.font(Style::Regular);
         let advance = |cp: u32| i32::from(font.glyph(cp).unwrap().advance_x);
         // Lam + Alef is one ligature glyph, narrower than the two letters unshaped.
@@ -131,7 +130,7 @@ mod tests {
         assert_eq!(measure.text_width(b"word", Style::Regular), "word".chars().map(advance).sum::<i32>());
         assert_ne!(
             measure.text_width(b"word", Style::Regular),
-            FontMeasure::new(family).text_width(b"word", Style::Regular)
+            FontMeasure::with_shaper(family, TextShaper::VERSION_3).text_width(b"word", Style::Regular)
         );
         // Arabic letters joined in a right-to-left run: Lam-Alef is one glyph.
         assert_eq!(
@@ -145,7 +144,7 @@ mod tests {
     fn indents_by_the_advances_of_the_en_and_em_spaces() {
         let regular = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/fonts/reader_small.epdfont"));
         let family = &FontFamily::new(EpdFont::parse(regular).unwrap());
-        let measure = FontMeasure::new(family);
+        let measure = FontMeasure::with_shaper(family, TextShaper::VERSION_3);
         let font = family.font(Style::Regular);
         let advance = |cp: u32| i32::from(font.glyph(cp).unwrap().advance_x);
         let widths: Vec<i32> = (0..4).map(|level| measure.indent_width(level)).collect();

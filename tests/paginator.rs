@@ -503,9 +503,15 @@ fn a_right_to_left_direction_turns_the_open_block_and_the_rest() {
         Owned::Run("later".into(), InlineStyle::REGULAR),
         Owned::BlockEnd,
     ];
-    let pages = paginate(events, config(), 0);
+    let pages = paginate(events.clone(), config(), 0);
     let lines: Vec<_> = pages[0].lines().map(|(line, ..)| line.clone()).collect();
-    // Right-to-left words run from the right edge; a left-aligned block flips to the right.
+    // A right-to-left line is set from the right edge, its Latin words in their order (bidi);
+    // a left-aligned block flips to the right.
+    assert_eq!(lines[0].words[1].x, 160 - 5 * 8);
+    assert_eq!(lines[0].words[0].x, 160 - 5 * 8 - 8 - 6 * 8);
+    let version_3 = LayoutSettings { typesetting: Typesetting::VERSION_3, ..config() };
+    let lines: Vec<_> = paginate(events.clone(), version_3, 0)[0].lines().map(|(line, ..)| line.clone()).collect();
+    // Version 3: the words from the right edge in their order.
     assert_eq!(lines[0].words[0].x, 160 - 6 * 8);
     assert_eq!(lines[1].style, BlockStyle::Right);
 }

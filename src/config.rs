@@ -26,10 +26,9 @@ pub struct LayoutSettings {
 }
 
 /// The typesetting rules that came with [`LAYOUT_VERSION`] 3 and 4, each of which can be turned
-/// off, so that a test shows which pages each one changes and why. With all of them off
-/// ([`Typesetting::VERSION_2`]) the pages are those of version 2, with the rules of version 3
-/// alone ([`Typesetting::VERSION_3`]) those of version 3; the reader lays out with all of them on
-/// ([`Typesetting::default`]).
+/// off, so that a test shows which pages each one changes and why. With the rules of version 3
+/// alone ([`Typesetting::VERSION_3`]) the pages are those of version 3; the reader lays out with
+/// all of them on ([`Typesetting::default`], [`Typesetting::VERSION_4`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Typesetting {
     /// The first piece of a word split at a line end carries a flag that shows its hyphen, and
@@ -59,21 +58,21 @@ pub struct Typesetting {
     /// the heading goes with it, and the headings right before that one too, four lines at
     /// most, unless that would leave the page empty. Off, a heading may be the last line of a page, as in version 2.
     pub keep_with_next: bool,
-    /// Not on yet: the glyphs of a word advance by the font's advances in sixteenths of a pixel,
+    /// Version 4: the glyphs of a word advance by the font's advances in sixteenths of a pixel,
     /// each drawn at the pixel nearest its pen position ([`Spacing::fractional`]). Off, by
     /// the whole-pixel advances, as in versions 2 and 3. A font of version 1 has only those.
     /// The measure and the renderer take it from [`Typesetting::spacing`].
     pub fractional_advances: bool,
-    /// Not on yet: the kerning pairs of the font move the glyphs of a word closer or apart
+    /// Version 4: the kerning pairs of the font move the glyphs of a word closer or apart
     /// ([`Spacing::kerning`]). Off, no kerning, as in versions 2 and 3; a font of version 1 has
     /// none.
     pub kerning: bool,
-    /// Not on yet: a word is as wide as its advance, where the pen ends after its last glyph
+    /// Version 4: a word is as wide as its advance, where the pen ends after its last glyph
     /// ([`TextShaper::advance_widths`]), so the space between two words is the font's space
     /// and side bearings. Off, as wide as the box of its ink from its origin (Arabic and Thai
     /// words: the sum of their advances), as in versions 2 and 3.
     pub advance_widths: bool,
-    /// Not on yet: bidi (UAX #9, `paperust_text::bidi`). A paragraph is right to left by its
+    /// Version 4: bidi (UAX #9, `paperust_text::bidi`). A paragraph is right to left by its
     /// `Direction` event, or else by its first strong character; its words are resolved into
     /// levels with the words around them, a word of more than one level is drawn in pieces of
     /// one, and each line is reordered: Hebrew and Arabic read from the right, Latin words and
@@ -82,7 +81,7 @@ pub struct Typesetting {
     /// its words from the right in their order, Arabic words are put in their own visual order
     /// and other words (Hebrew among them) are drawn left to right.
     pub bidi: bool,
-    /// Not on yet: line breaking inside words of Chinese, Japanese and Korean text by UAX #14
+    /// Version 4: line breaking inside words of Chinese, Japanese and Korean text by UAX #14
     /// (`paperust_text::linebreak`), with kinsoku: a word breaks only next to an ideographic
     /// character, and not where a line would start with closing punctuation, a small kana or
     /// a prolonged sound mark, nor end with opening punctuation; its pieces are glued, with no
@@ -93,38 +92,31 @@ pub struct Typesetting {
 
 impl Typesetting {
     /// Every rule on: the pages of the current version.
-    pub const CURRENT: Self = Self::VERSION_3;
+    pub const CURRENT: Self = Self::VERSION_4;
 
-    /// The rules of version 3: the pages of version 3.
-    pub const VERSION_3: Self = Self {
+    /// Every rule on: the pages of version 4.
+    pub const VERSION_4: Self = Self {
         hyphen_flag: true,
         spread_leftover: true,
         indent_box: true,
         widows_orphans: true,
         keep_with_next: true,
-        fractional_advances: false,
-        kerning: false,
-        advance_widths: false,
-        bidi: false,
-        cjk_breaks: false,
+        fractional_advances: true,
+        kerning: true,
+        advance_widths: true,
+        bidi: true,
+        cjk_breaks: true,
     };
 
-    /// The rules of version 3 with the fractional advances and the kerning, which are not on
-    /// in [`Typesetting::CURRENT`] yet.
-    pub const FINE: Self = Self { fractional_advances: true, kerning: true, ..Self::VERSION_3 };
-
-    /// Every rule off: the pages of version 2.
-    pub const VERSION_2: Self = Self {
-        hyphen_flag: false,
-        spread_leftover: false,
-        indent_box: false,
-        widows_orphans: false,
-        keep_with_next: false,
+    /// The rules of version 3, without those of version 4: the pages of version 3, kept for the
+    /// tests that show what version 4 changed.
+    pub const VERSION_3: Self = Self {
         fractional_advances: false,
         kerning: false,
         advance_widths: false,
         bidi: false,
         cjk_breaks: false,
+        ..Self::VERSION_4
     };
 
     /// The rules as bits, in a fixed order, for a cache key.
@@ -177,8 +169,9 @@ impl Default for Typesetting {
 /// stores pages differently, so that a page cache keyed on it does not take pages laid out by an
 /// older version for current ones. Version 2 has the starts: they came with pages that did not
 /// change, and the page cache of the reader that stores them has a format version of its own.
-/// Version 3 has the rules of [`Typesetting`].
-pub const LAYOUT_VERSION: u32 = 3;
+/// Version 3 has the rules of [`Typesetting`] up to `keep_with_next`, version 4 the fractional
+/// advances, the kerning, the advance widths, bidi and the CJK line breaks.
+pub const LAYOUT_VERSION: u32 = 4;
 
 impl LayoutSettings {
     /// Height of one text line in pixels for a font line height.

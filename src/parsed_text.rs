@@ -1205,7 +1205,7 @@ mod tests {
         // 75 px: 35 px for three gaps, 11 each and 2 left over, for the second and the third.
         assert_eq!(positions(Typesetting::CURRENT, 75), [0, 21, 43, 65]);
         // Version 2 dropped them: the last word ends 2 px short of the edge.
-        assert_eq!(positions(Typesetting::VERSION_2, 75), [0, 21, 42, 63]);
+        assert_eq!(positions(RULES_OFF, 75), [0, 21, 42, 63]);
     }
 
     #[test]
@@ -1361,14 +1361,15 @@ mod tests {
         let lines = layout(&mut current, 200, &Hyphenator::new(), true);
         assert_eq!(texts(&lines), ["aaa bbb"]);
         // Version 2 took it for the mark of a split word.
-        let mut old = block(BlockStyle::Left, "aaa\u{AD} bbb").with_typesetting(Typesetting::VERSION_2);
+        let mut old = block(BlockStyle::Left, "aaa\u{AD} bbb").with_typesetting(RULES_OFF);
         let lines = layout(&mut old, 200, &Hyphenator::new(), true);
         assert_eq!(texts(&lines), ["aaabbb"]);
     }
 
     #[test]
     fn cjk_characters_are_separate_words_at_their_own_positions() {
-        let mut block = ParsedText::new(BlockStyle::Left, 0, true, false);
+        // Version 3: every CJK character a word with a space before it (`cjk_breaks` off).
+        let mut block = ParsedText::new(BlockStyle::Left, 0, true, false).with_typesetting(Typesetting::VERSION_3);
         block.add_word("ab中文c".as_bytes().to_vec(), Style::Regular, SourcePos::new(2, 100));
         assert_eq!(block.len(), 4);
         let spans: Vec<_> = layout_with_spans(&mut block, 20, &Hyphenator::new(), true)
@@ -1386,7 +1387,7 @@ mod tests {
             ]
         );
         // Offsets saturate.
-        let mut block = ParsedText::new(BlockStyle::Left, 0, true, false);
+        let mut block = ParsedText::new(BlockStyle::Left, 0, true, false).with_typesetting(Typesetting::VERSION_3);
         block.add_word("中文".as_bytes().to_vec(), Style::Regular, SourcePos::new(0, u32::MAX - 1));
         let last = layout_with_spans(&mut block, 10, &Hyphenator::new(), true).pop().unwrap().1;
         assert_eq!(last, SourcePos::new(0, u32::MAX)..=SourcePos::new(0, u32::MAX));
@@ -1429,7 +1430,7 @@ mod tests {
         assert_eq!(lines[0].words.iter().map(|word| word.x).collect::<Vec<_>>(), [10, 50]);
         assert_eq!(lines[1].words[0].x, 0);
         // Version 2 put an em space into the first word.
-        let mut block = ParsedText::new(BlockStyle::Left, 2, true, false).with_typesetting(Typesetting::VERSION_2);
+        let mut block = ParsedText::new(BlockStyle::Left, 2, true, false).with_typesetting(RULES_OFF);
         for word in ["aaa", "bbb", "ccc"] {
             block.add_word(word.as_bytes().to_vec(), Style::Regular, SourcePos::START);
         }
@@ -1452,14 +1453,14 @@ mod tests {
         assert_eq!(texts(&lines), ["abcdef-", "ghijklm-", "nop"]);
         assert_eq!(lines[0].words[0].x, 10);
         // Version 2 split it against the whole line, the indent spaces added after.
-        assert_eq!(texts(&lay_out(Typesetting::VERSION_2))[0], "\u{2003}abcdefg-");
+        assert_eq!(texts(&lay_out(RULES_OFF))[0], "\u{2003}abcdefg-");
     }
 
     /// A right-to-left line keeps its indent on the right, where it starts.
     #[test]
     fn right_to_left_lines_indent_on_the_right() {
         let mut block = ParsedText::new(BlockStyle::Justified, 2, true, true);
-        for word in ["aaa", "bbb", "ccc"] {
+        for word in ["אאא", "בבב", "גגג"] {
             block.add_word(word.as_bytes().to_vec(), Style::Regular, SourcePos::START);
         }
         let lines = layout(&mut block, 80, &Hyphenator::new(), true);
@@ -1487,6 +1488,16 @@ mod tests {
     }
 
     const CJK: Typesetting = Typesetting { cjk_breaks: true, ..Typesetting::VERSION_3 };
+
+    /// Every rule off: the line breaking of layout version 2.
+    const RULES_OFF: Typesetting = Typesetting {
+        hyphen_flag: false,
+        spread_leftover: false,
+        indent_box: false,
+        widows_orphans: false,
+        keep_with_next: false,
+        ..Typesetting::VERSION_3
+    };
     const BIDI: Typesetting = Typesetting { bidi: true, ..Typesetting::VERSION_3 };
 
     /// CJK text breaks at its opportunities, glued: no line starts with a full stop or a small
