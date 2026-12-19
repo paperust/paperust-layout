@@ -325,6 +325,10 @@ impl ParsedText {
             return self.layout_in_windows(context, process_line, include_last_line, should_abort);
         }
 
+        // The first line is narrower by the indent box, so its first word is split against it.
+        if self.typesetting.indent_box {
+            self.apply_indentation(context.measure);
+        }
         if self.hyphenation && !self.pre_split_oversized_words(context, page_width, should_abort) {
             return false;
         }
@@ -613,7 +617,10 @@ impl ParsedText {
         page_width: i32,
         should_abort: &mut dyn FnMut() -> bool,
     ) -> bool {
-        let fits = |text: &[u8], style: Style| context.measure.text_width(text, style) <= page_width;
+        let fits = |text: &[u8], style: Style, width: i32| context.measure.text_width(text, style) <= width;
+        // The first piece of the first word goes on the first line, after the indent box.
+        let first_width = page_width - self.indent;
+        let width_of = |index: usize, pieces: usize| if index == 0 && pieces == 0 { first_width } else { page_width };
         let mut index = 0;
         let mut visited = 0usize;
         while index < self.words.len() {
@@ -626,7 +633,7 @@ impl ParsedText {
                 let word = &self.words[index];
                 (word.text.clone(), word.style)
             };
-            if fits(&strip_soft_hyphens(&word), style) {
+            if fits(&strip_soft_hyphens(&word), style, width_of(index, 0)) {
                 index += 1;
                 continue;
             }
@@ -639,7 +646,8 @@ impl ParsedText {
                     let mut start = 0;
                     loop {
                         let remaining = &word[start..];
-                        if fits(remaining, style) {
+                        let width = width_of(index, fragments.len());
+                        if fits(remaining, style, width) {
                             fragments.push(remaining.to_vec());
                             break;
                         }
@@ -648,14 +656,14 @@ impl ParsedText {
                         let best = rightmost_fit(
                             &word,
                             ahead.len(),
-                            |i| fits(&word[start..ahead[i].byte_offset], style),
+                            |i| fits(&word[start..ahead[i].byte_offset], style, width),
                             |i| {
                                 let info = ahead[i];
                                 let mut piece = word[start..info.byte_offset].to_vec();
                                 if info.inserts_hyphen {
                                     piece.push(b'-');
                                 }
-                                fits(&piece, style).then_some((piece, info.byte_offset))
+                                fits(&piece, style, width).then_some((piece, info.byte_offset))
                             },
                         );
                         let Some((piece, offset)) = best else {
@@ -670,7 +678,8 @@ impl ParsedText {
                 let mut remaining = word.clone();
                 // The limit guards against a split that makes no progress.
                 for _ in 0..100 {
-                    if fits(&strip_soft_hyphens(&remaining), style) {
+                    let width = width_of(index, fragments.len());
+                    if fits(&strip_soft_hyphens(&remaining), style, width) {
                         fragments.push(remaining);
                         break;
                     }
@@ -683,8 +692,8 @@ impl ParsedText {
                     let best = rightmost_fit(
                         &remaining,
                         positions.len(),
-                        |i| fits(&strip_soft_hyphens(&remaining[..positions[i]]), style),
-                        |i| fits(&prefix_at(positions[i]), style).then_some(positions[i]),
+                        |i| fits(&strip_soft_hyphens(&remaining[..positions[i]]), style, width),
+                        |i| fits(&prefix_at(positions[i]), style, width).then_some(positions[i]),
                     );
                     let Some(position) = best else {
                         fragments.push(remaining);
@@ -1068,6 +1077,22 @@ mod tests {
         assert_eq!(lines[0].words[0].text, "\u{2003}aaa".as_bytes());
         assert_eq!(lines[0].words.iter().map(|word| word.x).collect::<Vec<_>>(), [0, 50]);
         assert_eq!(lines[1].words[0].text, b"ccc");
+    }
+
+    /// A word wider than the line, first in its block, is split so that its first piece fits
+    /// after the indent.
+    #[test]
+    fn the_first_piece_of_a_long_first_word_fits_after_the_indent() {
+        let lay_out = |typesetting| {
+            let mut block = ParsedText::new(BlockStyle::Left, 2, true, false).with_typesetting(typesetting);
+            block.add_word(b"abcdefghijklmnop".to_vec(), Style::Regular, SourcePos::START);
+            layout(&mut block, 80, &Hyphenator::new(), true)
+        };
+        let lines = lay_out(Typesetting::CURRENT);
+        assert_eq!(texts(&lines), ["abcdef-", "ghijklm-", "nop"]);
+        assert_eq!(lines[0].words[0].x, 10);
+        // Version 2 split it against the whole line, the indent spaces added after.
+        assert_eq!(texts(&lay_out(Typesetting::VERSION_2))[0], "\u{2003}abcdefg-");
     }
 
     /// A right-to-left line keeps its indent on the right, where it starts.
