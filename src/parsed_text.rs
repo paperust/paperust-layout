@@ -168,6 +168,9 @@ pub struct ParsedText {
     pending_window_words: usize,
     style: BlockStyle,
     indent_level: u8,
+    /// The block's own indent in pixels ([`paperust_doc::Block::indent`]); `None`: the
+    /// setting's.
+    indent_pixels: Option<u16>,
     indent_applied: bool,
     /// The indent the first line of the block keeps before its first word, until that line is
     /// laid out ([`Typesetting::indent_box`]).
@@ -188,6 +191,7 @@ impl ParsedText {
             pending_window_words: 0,
             style,
             indent_level,
+            indent_pixels: None,
             indent_applied: false,
             indent: 0,
             hyphenation,
@@ -204,8 +208,20 @@ impl ParsedText {
         self
     }
 
+    /// Indents the first line by `indent` pixels (0: not at all) instead of the setting's
+    /// indent; `None` keeps the setting's.
+    pub fn with_indent(mut self, indent: Option<u16>) -> Self {
+        self.indent_pixels = indent;
+        self
+    }
+
     pub fn set_style(&mut self, style: BlockStyle) {
         self.style = style;
+    }
+
+    /// The indent of [`Self::with_indent`], for a first line not laid out yet.
+    pub fn set_indent(&mut self, indent: Option<u16>) {
+        self.indent_pixels = indent;
     }
 
     pub fn style(&self) -> BlockStyle {
@@ -370,7 +386,8 @@ impl ParsedText {
             };
             let rest = self.words.split_off(window_size.min(self.words.len()));
             let mut window = ParsedText::new(self.style, self.indent_level, self.hyphenation, self.rtl)
-                .with_typesetting(self.typesetting);
+                .with_typesetting(self.typesetting)
+                .with_indent(self.indent_pixels);
             window.indent_applied = self.indent_applied;
             window.indent = self.indent;
             window.lines_out = self.lines_out;
@@ -406,16 +423,23 @@ impl ParsedText {
     }
 
     /// Indents the first line: space before its first word, or em and en spaces in the text of
-    /// that word, as version 2 did.
+    /// that word, as version 2 did. The block's own indent replaces the setting's.
     fn apply_indentation(&mut self, measure: &dyn TextMeasure) {
-        if self.indent_level == 0 || self.indent_applied || self.style == BlockStyle::Center {
+        let own = match self.indent_pixels {
+            Some(0) => return,
+            None if self.indent_level == 0 => return,
+            own => own,
+        };
+        if self.indent_applied || self.style == BlockStyle::Center {
             return;
         }
         let Some(first) = self.words.front_mut() else { return };
         self.indent_applied = true;
         if self.typesetting.indent_box {
-            self.indent = measure.indent_width(self.indent_level).max(0);
+            let width = own.map_or_else(|| measure.indent_width(self.indent_level), i32::from);
+            self.indent = width.max(0);
         } else {
+            // Version 2 knew only the setting's spaces.
             first.text.splice(0..0, indent_text(self.indent_level).bytes());
         }
     }

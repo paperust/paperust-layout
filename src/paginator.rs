@@ -95,6 +95,9 @@ enum Step {
     /// and starts the next line at its top; a chapter that waits for the break
     /// ([`Event::ChapterStart`]) starts on the new page.
     PageBreak,
+    /// Ends the page if anything is on it, and starts the next line at its top, for a block
+    /// that starts a page ([`Block::break_before`]); unlike [`Step::PageBreak`] it ends no part.
+    Break,
     /// Emits the last page and ends the document.
     Finish,
 }
@@ -722,7 +725,9 @@ impl Anchors {
 /// - `Direction`: right-to-left (or back) for the open block and the blocks after it.
 /// - `BlockStart`: opens a block; a block still open is closed first. Alignment
 ///   [`Align::Default`] is the reader's paragraph setting; the first line is indented by the
-///   setting.
+///   block's [`Block::indent`] in pixels, or by the setting if it has none (not at all when
+///   centred). A block with [`Block::break_before`] starts a page unless the page is empty;
+///   unlike `PageBreak` it ends no part in the HTML rules.
 /// - `Run`: its words join the open block (a paragraph opens for words outside any block). A
 ///   block that grows past [`MAX_WORDS_PER_BLOCK`] words is laid out as [`LongBlocks`] says.
 ///   `glue` is not followed yet: the run starts a new word.
@@ -1056,12 +1061,14 @@ impl Paginator {
             }
             Event::BlockStart(block) => {
                 self.opening = block;
-                if self.html && self.open.is_some() && self.block.as_ref().is_none_or(ParsedText::is_empty) {
-                    self.steps.push_back(Step::Restyle);
-                } else {
+                let restyle = self.html && self.open.is_some() && self.block.as_ref().is_none_or(ParsedText::is_empty);
+                if !restyle {
                     self.end_block();
-                    self.steps.push_back(Step::Open);
                 }
+                if block.break_before {
+                    self.steps.push_back(Step::Break);
+                }
+                self.steps.push_back(if restyle { Step::Restyle } else { Step::Open });
             }
             // `glue` is not followed yet: words of mixed style are two words, as HTML lays
             // them out today.
@@ -1230,6 +1237,7 @@ impl Paginator {
     fn new_block(&self, block: Block) -> ParsedText {
         ParsedText::new(self.block_style(block.align), self.settings.indent_level, self.settings.hyphenation, self.rtl)
             .with_typesetting(self.settings.typesetting)
+            .with_indent(block.indent)
     }
 
     /// Runs the queued steps until the queue is empty or the batch has to stop.
@@ -1252,7 +1260,10 @@ impl Paginator {
                     let block = self.opening;
                     let style = self.block_style(block.align);
                     match self.block.as_mut() {
-                        Some(text) => text.set_style(style),
+                        Some(text) => {
+                            text.set_style(style);
+                            text.set_indent(block.indent);
+                        }
                         None => self.block = Some(self.new_block(block)),
                     }
                     self.open = Some(block);
@@ -1424,6 +1435,18 @@ impl Paginator {
                         self.part_open = false;
                     }
                     let within_limit = if self.sheet.page.elements.is_empty() && !self.html {
+                        self.sheet.y = 0;
+                        true
+                    } else {
+                        batch.complete_page(&mut self.sheet)
+                    };
+                    self.start_waiting_chapter(batch.total);
+                    if !within_limit {
+                        return Outcome::Full;
+                    }
+                }
+                Step::Break => {
+                    let within_limit = if self.sheet.page.elements.is_empty() {
                         self.sheet.y = 0;
                         true
                     } else {

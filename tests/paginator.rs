@@ -1334,3 +1334,80 @@ fn a_heading_goes_to_the_next_page_with_the_block_after_it() {
     let events = with(0, &["h0", "h1", "h2"], 1);
     assert_eq!(line_starts(&paginate(events, config(), 0))[0], ["h0", "h1", "h2"]);
 }
+
+/// The first words of the lines with their places in the line: `x word`.
+fn first_words(pages: &[Page]) -> Vec<String> {
+    pages
+        .iter()
+        .flat_map(|page| page.lines())
+        .map(|(line, _, _)| format!("{} {}", line.words[0].x, String::from_utf8_lossy(&line.words[0].text)))
+        .collect()
+}
+
+#[test]
+fn a_block_indents_by_its_own_indent_or_else_by_the_setting() {
+    let block = |align, indent| Owned::BlockStart(Block::new(Role::Paragraph, align).with_indent(indent));
+    let mut events = Vec::new();
+    for (word, align, indent) in [
+        ("setting", Align::Left, None),
+        ("own", Align::Left, Some(24)),
+        ("none", Align::Left, Some(0)),
+        ("centred", Align::Center, Some(24)),
+        ("justified", Align::Justify, Some(16)),
+    ] {
+        events.push(block(align, indent));
+        events.push(Owned::Run(format!("{word} a b c d e f g h i j k l"), InlineStyle::REGULAR));
+        events.push(Owned::BlockEnd);
+    }
+    // The setting's indent is 8 pixels here; a block's own replaces it, the first line only.
+    let config = LayoutSettings { indent_level: 2, viewport_height: 1000, ..config() };
+    let lines = first_words(&paginate(events.clone(), config.clone(), 0));
+    assert_eq!(
+        lines,
+        ["8 setting", "0 g", "24 own", "0 h", "0 none", "0 i", "4 centred", "36 g", "16 justified", "0 e"]
+    );
+    // Without the setting's indent a block's own still counts.
+    let lines = first_words(&paginate(events.clone(), LayoutSettings { indent_level: 0, ..config.clone() }, 0));
+    assert_eq!(lines[..4], ["0 setting", "0 g", "24 own", "0 h"]);
+    // A block that restyles an empty one before it takes its indent (HTML rules).
+    let restyled = vec![
+        block(Align::Left, Some(0)),
+        block(Align::Left, Some(40)),
+        Owned::Run("word".into(), InlineStyle::REGULAR),
+    ];
+    let mut parser = Paginated::new(Script::new(restyled), config).with_html_blocks();
+    let mut pages = Vec::new();
+    while parser.has_more_content() {
+        assert!(parser.parse_pages(&Monospace, &mut |page| pages.push(page), 0, &mut || false));
+    }
+    assert_eq!(first_words(&pages), ["40 word"]);
+}
+
+#[test]
+fn a_block_that_breaks_before_starts_a_page_but_never_an_empty_one_nor_a_part() {
+    let breaking = || Owned::BlockStart(Block::PARAGRAPH.with_break_before(true));
+    let mut events = vec![breaking(), Owned::Run("first".into(), InlineStyle::REGULAR), Owned::BlockEnd];
+    events.extend(paragraph("second"));
+    events.extend([breaking(), Owned::Anchor("third"), Owned::Run("third".into(), InlineStyle::REGULAR)]);
+    // A block left open and an empty block restyled by a breaking one (HTML rules).
+    events.extend([Owned::BlockStart(Block::PARAGRAPH), breaking(), Owned::Run("fourth".into(), InlineStyle::REGULAR)]);
+    events.push(Owned::BlockEnd);
+    for batch in [0, 1, 2] {
+        let pages = paginate(events.clone(), config(), batch);
+        assert_eq!(
+            lines(&pages),
+            ["0: first", "40: second", "--", "0: third", "--", "0: fourth", "--"],
+            "batch {batch}"
+        );
+        assert_starts(&events, &pages);
+        let (pages, parser) = paginate_html(events.clone(), batch);
+        assert_eq!(
+            lines(&pages),
+            ["0: first", "40: second", "--", "0: third", "--", "0: fourth", "--"],
+            "batch {batch}"
+        );
+        let paginator = parser.paginator();
+        assert_eq!(paginator.parts_done(), 1, "the end of the events ends the only part");
+        assert_eq!(paginator.anchor_page(0, "third"), Some(1));
+    }
+}
