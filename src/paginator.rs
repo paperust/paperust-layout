@@ -823,6 +823,9 @@ pub struct Paginator {
     part: u16,
     /// With the HTML rules: the part has events and its last page is not emitted yet.
     part_open: bool,
+    /// The page a [`Step::Break`] started, while nothing else completed a page: if it is still
+    /// empty when the part ends, it is not emitted (a break after the last block of a document).
+    broke_at: Option<u32>,
     /// Lines of the open block laid out past the page limit.
     overflow: Overflow,
 }
@@ -862,6 +865,7 @@ impl Paginator {
             anchors: None,
             part: 0,
             part_open: false,
+            broke_at: None,
             overflow: Overflow::default(),
         }
     }
@@ -1185,6 +1189,12 @@ impl Paginator {
         }
     }
 
+    /// The page being filled, `page`, is empty and only a [`Step::Break`] started it: the part
+    /// ends without it. Taken: a part end forgets the break.
+    fn ends_on_break(&mut self, page: u32) -> bool {
+        self.broke_at.take() == Some(page) && self.sheet.page.elements.is_empty()
+    }
+
     /// A chapter that [`Event::ChapterStart`] started starts on `page`, unless the last one does.
     fn start_waiting_chapter(&mut self, page: u32) {
         if std::mem::take(&mut self.chapter_start) && self.chapters.sections.last().is_none_or(|last| last.page != page)
@@ -1427,14 +1437,16 @@ impl Paginator {
                     (self.block_page, self.chapter) = (None, None);
                 }
                 Step::PageBreak => {
+                    let broken = self.ends_on_break(batch.total);
                     if self.html {
-                        // The end of a part: its last page, even an empty one.
+                        // The end of a part: its last page, even an empty one, but for one that
+                        // only a break before a block started.
                         let anchors = self.anchors.get_or_insert_default();
-                        anchors.bind_all(batch.total);
+                        anchors.bind_all(if broken { batch.total - 1 } else { batch.total });
                         anchors.parts_done = anchors.parts_done.max(self.part.saturating_add(1));
                         self.part_open = false;
                     }
-                    let within_limit = if self.sheet.page.elements.is_empty() && !self.html {
+                    let within_limit = if self.sheet.page.elements.is_empty() && (!self.html || broken) {
                         self.sheet.y = 0;
                         true
                     } else {
@@ -1450,7 +1462,9 @@ impl Paginator {
                         self.sheet.y = 0;
                         true
                     } else {
-                        batch.complete_page(&mut self.sheet)
+                        let within_limit = batch.complete_page(&mut self.sheet);
+                        self.broke_at = Some(batch.total);
+                        within_limit
                     };
                     self.start_waiting_chapter(batch.total);
                     if !within_limit {
@@ -1458,11 +1472,13 @@ impl Paginator {
                     }
                 }
                 Step::Finish => {
+                    let broken = self.ends_on_break(batch.total);
                     if let Some(anchors) = self.anchors.as_mut() {
-                        anchors.bind_all(batch.total);
+                        anchors.bind_all(if broken { batch.total - 1 } else { batch.total });
                     }
-                    // The last part ends with its last page, even an empty one.
-                    if !self.sheet.page.elements.is_empty() || self.part_open {
+                    // The last part ends with its last page, even an empty one, but for one that
+                    // only a break before a block started.
+                    if !self.sheet.page.elements.is_empty() || (self.part_open && !broken) {
                         self.part_open = false;
                         (batch.on_page)(self.sheet.take_page());
                         batch.total += 1;
