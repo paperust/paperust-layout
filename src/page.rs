@@ -1,5 +1,7 @@
 //! Laid-out content: lines of positioned words and pages of lines.
 
+use std::fmt;
+
 use paperust_doc::SourcePos;
 use paperust_fonts::Style;
 
@@ -16,12 +18,25 @@ pub enum BlockStyle {
 /// With bidi ([`crate::Typesetting::bidi`]) a word of more than one direction is drawn as
 /// several, one per piece of one direction, in the order of the text (their `x` give the order
 /// on the line), and `rtl` says that the piece is drawn right to left.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LineWord {
     pub text: Vec<u8>,
     pub x: u16,
     pub style: Style,
     pub rtl: bool,
+}
+
+/// As derived, with `rtl` shown only when it is set, so that the debug form of the pages that
+/// have no right-to-left piece, which tests hash into digests, is that of before the field.
+impl fmt::Debug for LineWord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut word = f.debug_struct("LineWord");
+        word.field("text", &self.text).field("x", &self.x).field("style", &self.style);
+        if self.rtl {
+            word.field("rtl", &self.rtl);
+        }
+        word.finish()
+    }
 }
 
 /// One line of text.
@@ -69,5 +84,18 @@ impl Page {
             PageElement::Line { line, x, y } => Some((line, *x, *y)),
             PageElement::Image { .. } => None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_word_shows_rtl_only_when_set() {
+        let word = LineWord { text: b"ab".to_vec(), x: 3, style: Style::Bold, rtl: false };
+        assert_eq!(format!("{word:?}"), "LineWord { text: [97, 98], x: 3, style: Bold }");
+        let word = LineWord { rtl: true, ..word };
+        assert_eq!(format!("{word:?}"), "LineWord { text: [97, 98], x: 3, style: Bold, rtl: true }");
     }
 }
