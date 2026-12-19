@@ -12,12 +12,16 @@ pub enum BlockStyle {
     Right,
 }
 
-/// A word and its horizontal position in the line.
+/// A word and its horizontal position in the line: the left edge of the run it is drawn as.
+/// With bidi ([`crate::Typesetting::bidi`]) a word of more than one direction is drawn as
+/// several, one per piece of one direction, in the order of the text (their `x` give the order
+/// on the line), and `rtl` says that the piece is drawn right to left.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LineWord {
     pub text: Vec<u8>,
     pub x: u16,
     pub style: Style,
+    pub rtl: bool,
 }
 
 /// One line of text.

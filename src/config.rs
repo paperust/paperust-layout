@@ -1,6 +1,6 @@
 //! Layout settings of the reader.
 
-use paperust_fonts::Spacing;
+use paperust_fonts::{Spacing, TextShaper};
 
 use crate::page::BlockStyle;
 
@@ -68,6 +68,27 @@ pub struct Typesetting {
     /// ([`Spacing::kerning`]). Off, no kerning, as in versions 2 and 3; a font of version 1 has
     /// none.
     pub kerning: bool,
+    /// Not on yet: a word is as wide as its advance, where the pen ends after its last glyph
+    /// ([`TextShaper::advance_widths`]), so the space between two words is the font's space
+    /// and side bearings. Off, as wide as the box of its ink from its origin (Arabic and Thai
+    /// words: the sum of their advances), as in versions 2 and 3.
+    pub advance_widths: bool,
+    /// Not on yet: bidi (UAX #9, `paperust_text::bidi`). A paragraph is right to left by its
+    /// `Direction` event, or else by its first strong character; its words are resolved into
+    /// levels with the words around them, a word of more than one level is drawn in pieces of
+    /// one, and each line is reordered: Hebrew and Arabic read from the right, Latin words and
+    /// numbers among them from the left. Words are shaped in runs of one direction
+    /// ([`TextShaper::runs`]). Off, as in versions 2 and 3: a right-to-left paragraph only puts
+    /// its words from the right in their order, Arabic words are put in their own visual order
+    /// and other words (Hebrew among them) are drawn left to right.
+    pub bidi: bool,
+    /// Not on yet: line breaking inside words of Chinese, Japanese and Korean text by UAX #14
+    /// (`paperust_text::linebreak`), with kinsoku: a word breaks only next to an ideographic
+    /// character, and not where a line would start with closing punctuation, a small kana or
+    /// a prolonged sound mark, nor end with opening punctuation; its pieces are glued, with no
+    /// space between them (a justified line stretches them like spaces). Off, as in versions
+    /// 2 and 3: every CJK character is a word of its own, with a space before it.
+    pub cjk_breaks: bool,
 }
 
 impl Typesetting {
@@ -83,6 +104,9 @@ impl Typesetting {
         keep_with_next: true,
         fractional_advances: false,
         kerning: false,
+        advance_widths: false,
+        bidi: false,
+        cjk_breaks: false,
     };
 
     /// The rules of version 3 with the fractional advances and the kerning, which are not on
@@ -98,6 +122,9 @@ impl Typesetting {
         keep_with_next: false,
         fractional_advances: false,
         kerning: false,
+        advance_widths: false,
+        bidi: false,
+        cjk_breaks: false,
     };
 
     /// The rules as bits, in a fixed order, for a cache key.
@@ -110,6 +137,9 @@ impl Typesetting {
             keep_with_next,
             fractional_advances,
             kerning,
+            advance_widths,
+            bidi,
+            cjk_breaks,
         } = *self;
         u32::from(hyphen_flag)
             | u32::from(spread_leftover) << 1
@@ -118,11 +148,21 @@ impl Typesetting {
             | u32::from(keep_with_next) << 4
             | u32::from(fractional_advances) << 5
             | u32::from(kerning) << 6
+            | u32::from(advance_widths) << 7
+            | u32::from(bidi) << 8
+            | u32::from(cjk_breaks) << 9
     }
 
     /// How the glyphs of a word are spaced when it is measured and drawn.
     pub fn spacing(&self) -> Spacing {
         Spacing { fractional: self.fractional_advances, kerning: self.kerning }
+    }
+
+    /// The shaper that measures the words ([`crate::FontMeasure::with_shaper`]) and that the
+    /// renderer draws them with: the spacing, runs of one direction with [`Self::bidi`], and
+    /// [`Self::advance_widths`].
+    pub fn shaper(&self) -> TextShaper {
+        TextShaper { spacing: self.spacing(), runs: self.bidi, advance_widths: self.advance_widths }
     }
 }
 

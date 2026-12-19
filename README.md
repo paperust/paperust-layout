@@ -79,10 +79,15 @@ own page cache).
   differently or gives the pages other starts, so that a page cache keyed on it (the reader's
   `RenderConfig::cache_key` in paperust-app) does not reuse pages of an older layout.
   `Typesetting` has a switch per rule of version 3 (`hyphen_flag`, `spread_leftover`,
-  `indent_box`, `widows_orphans`, `keep_with_next`), and two more that are not on yet
-  (`fractional_advances` and `kerning`, the glyphs of a word spaced by the font's advances in
-  sixteenths of a pixel and its kerning pairs, which `Typesetting::spacing` gives to the measure
-  and the renderer; `FINE` is version 3 with them): `CURRENT` (`VERSION_3`) turns the rules of
+  `indent_box`, `widows_orphans`, `keep_with_next`), and five more that are not on yet:
+  `fractional_advances` and `kerning` (the glyphs of a word spaced by the font's advances in
+  sixteenths of a pixel and its kerning pairs; `FINE` is version 3 with them), `advance_widths`
+  (a word as wide as its advance rather than its ink), `bidi` (the paragraph level from the
+  `Direction` event or the first strong character, the words resolved into levels by UAX #9 of
+  paperust-text with the words around them, a word of two directions drawn in pieces of one
+  (`LineWord::rtl`), each line reordered) and `cjk_breaks` (CJK words broken at the
+  opportunities of UAX #14 with kinsoku, their pieces glued); `Typesetting::shaper` gives the
+  measure and the renderer the same `TextShaper`. `CURRENT` (`VERSION_3`) turns the rules of
   version 3 on, `VERSION_2` gives the pages of version 2, and a test can turn on one rule alone.
 
 ## Limits and security
