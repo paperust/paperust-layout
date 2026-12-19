@@ -1,6 +1,6 @@
 //! Text measurement used by the layout.
 
-use paperust_fonts::{FontFamily, Style};
+use paperust_fonts::{FontFamily, Spacing, Style};
 
 /// Metrics of the font a block is laid out with.
 pub trait TextMeasure {
@@ -26,21 +26,30 @@ pub(crate) fn indent_text(level: u8) -> &'static str {
 }
 
 /// [`TextMeasure`] over a font family, measuring words as the renderer draws them: the bounding
-/// box of the drawn glyphs, or the sum of the advances of shaped Arabic and Thai text.
+/// box of the drawn glyphs spaced by a [`Spacing`], or the sum of the advances of shaped Arabic
+/// and Thai text.
 #[derive(Clone, Copy)]
 pub struct FontMeasure<'a> {
     family: &'a FontFamily<'a>,
+    spacing: Spacing,
 }
 
 impl<'a> FontMeasure<'a> {
+    /// Measures with whole-pixel advances and no kerning ([`Spacing::WHOLE`]).
     pub fn new(family: &'a FontFamily<'a>) -> Self {
-        Self { family }
+        Self::with_spacing(family, Spacing::WHOLE)
+    }
+
+    /// Measures words spaced as the renderer draws them with `spacing`
+    /// ([`crate::Typesetting::spacing`]).
+    pub fn with_spacing(family: &'a FontFamily<'a>, spacing: Spacing) -> Self {
+        Self { family, spacing }
     }
 }
 
 impl TextMeasure for FontMeasure<'_> {
     fn text_width(&self, text: &[u8], style: Style) -> i32 {
-        self.family.font(style).render_width(text)
+        self.family.font(style).render_width_spaced(text, self.spacing)
     }
 
     fn space_width(&self) -> i32 {
@@ -85,6 +94,14 @@ mod tests {
         // A Thai mark takes no advance.
         assert_eq!(measure.text_width("กี่".as_bytes(), Style::Regular), advance(0x0E01));
         assert_eq!(measure.text_width(b"word", Style::Regular), font.text_width(b"word"));
+        // Spacing changes neither Arabic nor Thai text, nor a font of version 1.
+        let fine = FontMeasure::with_spacing(family, Spacing::FINE);
+        for word in ["لا", "กี่", "word", "AVATAR"] {
+            assert_eq!(
+                fine.text_width(word.as_bytes(), Style::Regular),
+                measure.text_width(word.as_bytes(), Style::Regular)
+            );
+        }
     }
 
     /// The indent is as wide as the spaces version 2 put into the first word.

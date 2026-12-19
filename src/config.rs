@@ -1,5 +1,7 @@
 //! Layout settings of the reader.
 
+use paperust_fonts::Spacing;
+
 use crate::page::BlockStyle;
 
 /// Everything of the reader's settings that the paginator lays pages out by. The font is the
@@ -23,10 +25,11 @@ pub struct LayoutSettings {
     pub typesetting: Typesetting,
 }
 
-/// The typesetting rules that came with [`LAYOUT_VERSION`] 3, each of which can be turned off,
-/// so that a test shows which pages each one changes and why. With all of them off
-/// ([`Typesetting::VERSION_2`]) the pages are those of version 2; the reader lays out with all of
-/// them on ([`Typesetting::default`]).
+/// The typesetting rules that came with [`LAYOUT_VERSION`] 3 and 4, each of which can be turned
+/// off, so that a test shows which pages each one changes and why. With all of them off
+/// ([`Typesetting::VERSION_2`]) the pages are those of version 2, with the rules of version 3
+/// alone ([`Typesetting::VERSION_3`]) those of version 3; the reader lays out with all of them on
+/// ([`Typesetting::default`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Typesetting {
     /// The first piece of a word split at a line end carries a flag that shows its hyphen, and
@@ -56,12 +59,35 @@ pub struct Typesetting {
     /// the heading goes with it, and the headings right before that one too, four lines at
     /// most, unless that would leave the page empty. Off, a heading may be the last line of a page, as in version 2.
     pub keep_with_next: bool,
+    /// Not on yet: the glyphs of a word advance by the font's advances in sixteenths of a pixel,
+    /// each drawn at the pixel nearest its pen position ([`Spacing::fractional`]). Off, by
+    /// the whole-pixel advances, as in versions 2 and 3. A font of version 1 has only those.
+    /// The measure and the renderer take it from [`Typesetting::spacing`].
+    pub fractional_advances: bool,
+    /// Not on yet: the kerning pairs of the font move the glyphs of a word closer or apart
+    /// ([`Spacing::kerning`]). Off, no kerning, as in versions 2 and 3; a font of version 1 has
+    /// none.
+    pub kerning: bool,
 }
 
 impl Typesetting {
     /// Every rule on: the pages of the current version.
-    pub const CURRENT: Self =
-        Self { hyphen_flag: true, spread_leftover: true, indent_box: true, widows_orphans: true, keep_with_next: true };
+    pub const CURRENT: Self = Self::VERSION_3;
+
+    /// The rules of version 3: the pages of version 3.
+    pub const VERSION_3: Self = Self {
+        hyphen_flag: true,
+        spread_leftover: true,
+        indent_box: true,
+        widows_orphans: true,
+        keep_with_next: true,
+        fractional_advances: false,
+        kerning: false,
+    };
+
+    /// The rules of version 3 with the fractional advances and the kerning, which are not on
+    /// in [`Typesetting::CURRENT`] yet.
+    pub const FINE: Self = Self { fractional_advances: true, kerning: true, ..Self::VERSION_3 };
 
     /// Every rule off: the pages of version 2.
     pub const VERSION_2: Self = Self {
@@ -70,16 +96,33 @@ impl Typesetting {
         indent_box: false,
         widows_orphans: false,
         keep_with_next: false,
+        fractional_advances: false,
+        kerning: false,
     };
 
     /// The rules as bits, in a fixed order, for a cache key.
     pub fn bits(&self) -> u32 {
-        let Self { hyphen_flag, spread_leftover, indent_box, widows_orphans, keep_with_next } = *self;
+        let Self {
+            hyphen_flag,
+            spread_leftover,
+            indent_box,
+            widows_orphans,
+            keep_with_next,
+            fractional_advances,
+            kerning,
+        } = *self;
         u32::from(hyphen_flag)
             | u32::from(spread_leftover) << 1
             | u32::from(indent_box) << 2
             | u32::from(widows_orphans) << 3
             | u32::from(keep_with_next) << 4
+            | u32::from(fractional_advances) << 5
+            | u32::from(kerning) << 6
+    }
+
+    /// How the glyphs of a word are spaced when it is measured and drawn.
+    pub fn spacing(&self) -> Spacing {
+        Spacing { fractional: self.fractional_advances, kerning: self.kerning }
     }
 }
 
