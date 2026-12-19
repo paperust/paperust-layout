@@ -359,7 +359,14 @@ impl Batch<'_> {
         if sheet.y + self.line_height > self.viewport_height {
             let cut = sheet.cut(info, self.typesetting, self.line_height, self.viewport_height);
             let (tail, y) = (sheet.tail, sheet.y);
-            let carried = cut.map(|cut| sheet.page.elements.split_off(cut.index()));
+            // The fresh page gets a vector as large as the full one, so that filling it does
+            // not grow it from the few lines carried.
+            let carried = cut.map(|cut| {
+                let elements = &mut sheet.page.elements;
+                let mut carried = Vec::with_capacity(elements.capacity());
+                carried.extend(elements.drain(cut.index()..));
+                carried
+            });
             placed.within_limit = self.complete_page(sheet);
             if let (Some(cut), Some(carried)) = (cut, carried) {
                 sheet.carry(cut, carried, tail, y);
