@@ -1,6 +1,6 @@
 //! Text measurement used by the layout.
 
-use paperust_fonts::{FontFamily, Spacing, Style};
+use paperust_fonts::{FontFamily, Run, Shaper, Spacing, Style, TextShaper};
 
 /// Metrics of the font a block is laid out with.
 pub trait TextMeasure {
@@ -25,31 +25,35 @@ pub(crate) fn indent_text(level: u8) -> &'static str {
     }
 }
 
-/// [`TextMeasure`] over a font family, measuring words as the renderer draws them: the bounding
-/// box of the drawn glyphs spaced by a [`Spacing`], or the sum of the advances of shaped Arabic
-/// and Thai text.
+/// [`TextMeasure`] over a font family, measuring words with the [`Shaper`] the renderer draws
+/// them with ([`TextShaper`]), so that the two cannot drift.
 #[derive(Clone, Copy)]
 pub struct FontMeasure<'a> {
     family: &'a FontFamily<'a>,
-    spacing: Spacing,
+    shaper: TextShaper,
 }
 
 impl<'a> FontMeasure<'a> {
-    /// Measures with whole-pixel advances and no kerning ([`Spacing::WHOLE`]).
+    /// Measures with the shaping of version 3 and whole-pixel advances
+    /// ([`TextShaper::VERSION_3`]).
     pub fn new(family: &'a FontFamily<'a>) -> Self {
-        Self::with_spacing(family, Spacing::WHOLE)
+        Self::with_shaper(family, TextShaper::VERSION_3)
     }
 
-    /// Measures words spaced as the renderer draws them with `spacing`
-    /// ([`crate::Typesetting::spacing`]).
+    /// Measures with the shaping of version 3 and `spacing`.
     pub fn with_spacing(family: &'a FontFamily<'a>, spacing: Spacing) -> Self {
-        Self { family, spacing }
+        Self::with_shaper(family, TextShaper::version_3(spacing))
+    }
+
+    /// Measures words as `shaper` places them ([`crate::Typesetting::shaper`]).
+    pub fn with_shaper(family: &'a FontFamily<'a>, shaper: TextShaper) -> Self {
+        Self { family, shaper }
     }
 }
 
 impl TextMeasure for FontMeasure<'_> {
     fn text_width(&self, text: &[u8], style: Style) -> i32 {
-        self.family.font(style).render_width_spaced(text, self.spacing)
+        self.shaper.width(Run::ltr(text), self.family.font(style))
     }
 
     fn space_width(&self) -> i32 {
