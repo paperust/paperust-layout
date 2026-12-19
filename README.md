@@ -26,7 +26,8 @@ own page cache).
   [paperust-hyphen](https://github.com/paperust/paperust-hyphen) and the viewport width.
 - `TextMeasure` is the font metrics trait; `FontMeasure` implements it over a `FontFamily` of
   [paperust-fonts](https://github.com/paperust/paperust-fonts) as the renderer draws: the box of
-  the drawn glyphs, with Arabic and Thai shaped.
+  the drawn glyphs, spaced by a `Spacing` (`FontMeasure::with_spacing`; whole-pixel advances
+  with `new`), with Arabic and Thai shaped.
 - `Page`, `PageElement` (a `Line` of `LineWord`s, or an `Image` with the path of a converted
   BMP), `TextLine`. A page has its `start`: the position in the source (`SourcePos` of
   paperust-doc) of its first word or picture. Every word has the position of its run plus its
@@ -78,8 +79,11 @@ own page cache).
   differently or gives the pages other starts, so that a page cache keyed on it (the reader's
   `RenderConfig::cache_key` in paperust-app) does not reuse pages of an older layout.
   `Typesetting` has a switch per rule of version 3 (`hyphen_flag`, `spread_leftover`,
-  `indent_box`, `widows_orphans`, `keep_with_next`): `CURRENT` turns them all on,
-  `VERSION_2` gives the pages of version 2, and a test can turn on one rule alone.
+  `indent_box`, `widows_orphans`, `keep_with_next`), and two more that are not on yet
+  (`fractional_advances` and `kerning`, the glyphs of a word spaced by the font's advances in
+  sixteenths of a pixel and its kerning pairs, which `Typesetting::spacing` gives to the measure
+  and the renderer; `FINE` is version 3 with them): `CURRENT` (`VERSION_3`) turns the rules of
+  version 3 on, `VERSION_2` gives the pages of version 2, and a test can turn on one rule alone.
 
 ## Limits and security
 
