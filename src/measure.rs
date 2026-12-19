@@ -51,12 +51,14 @@ impl TextMeasure for FontMeasure<'_> {
         i32::from(self.family.regular.advance_y())
     }
 
-    /// The advances of the en and em spaces of the regular face; a face without an em space
-    /// takes the advance of `M`, or the line height, and one without an en space half of that.
+    /// The advances of the en and em spaces of the regular face.
     fn indent_width(&self, level: u8) -> i32 {
+        // A font without these spaces: as wide as the renderer drew them in version 2, two
+        // spaces for the em and one for the en.
         let advance = |cp: u32| self.family.glyph(cp, Style::Regular).map(|glyph| i32::from(glyph.advance_x));
-        let em = advance(0x2003).or_else(|| advance(u32::from(b'M'))).unwrap_or_else(|| self.line_height());
-        let en = advance(0x2002).unwrap_or(em / 2);
+        let space = advance(u32::from(b' '));
+        let em = advance(0x2003).or(space.map(|space| 2 * space)).unwrap_or_else(|| self.line_height());
+        let en = advance(0x2002).or(space).unwrap_or(em / 2);
         indent_text(level).chars().map(|space| if space == '\u{2003}' { em } else { en }).sum()
     }
 }
@@ -83,5 +85,17 @@ mod tests {
         // A Thai mark takes no advance.
         assert_eq!(measure.text_width("กี่".as_bytes(), Style::Regular), advance(0x0E01));
         assert_eq!(measure.text_width(b"word", Style::Regular), font.text_width(b"word"));
+    }
+
+    /// The indent is as wide as the spaces version 2 put into the first word.
+    #[test]
+    fn indents_by_the_advances_of_the_en_and_em_spaces() {
+        let regular = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/fonts/reader_small.epdfont"));
+        let family = &FontFamily::new(EpdFont::parse(regular).unwrap());
+        let measure = FontMeasure::new(family);
+        let font = family.font(Style::Regular);
+        let advance = |cp: u32| i32::from(font.glyph(cp).unwrap().advance_x);
+        let widths: Vec<i32> = (0..4).map(|level| measure.indent_width(level)).collect();
+        assert_eq!(widths, [0, advance(0x2002), advance(0x2003), advance(0x2003) + advance(0x2002)]);
     }
 }
