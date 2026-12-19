@@ -14,8 +14,11 @@ own page cache).
 ## Features
 
 - `ParsedText`: greedy line filling of one block (a paragraph or a heading) with hyphenation,
-  justification (`BlockStyle::Justified`, `Left`, `Center`, `Right`), first-line indent and
-  right-to-left lines. Attaching punctuation stays with the previous word, a line may break
+  justification (`BlockStyle::Justified`, `Left`, `Center`, `Right`; a justified line spreads
+  the pixels left over among its gaps, so it ends at the right edge), a first-line indent before
+  the first word (`TextMeasure::indent_width`; on the right of a right-to-left line) and
+  right-to-left lines. A word split at a line end has a `hyphen_after` flag, and each line is
+  handed out with a `LineInfo` that says whether it is the first and the last of its block. Attaching punctuation stays with the previous word, a line may break
   between any two CJK characters, soft hyphens are break points, and with hyphenation on, words
   wider than the line are split before layout. Lines are taken off the front as they are
   emitted, so an interrupted layout keeps exactly the words that are not on a page yet.
@@ -42,8 +45,11 @@ own page cache).
   `Chapter` event gets the page of its block's first line, a `ChapterStart` the page it starts
   on, named by the words between `TitleStart` and `TitleEnd`), pictures (placed as the C++
   firmware places them in EPUB chapters, their file named by `with_image_names` from the handle
-  the image sink of the source gave them), and a page limit per batch after which it continues
-  exactly where it stopped. The work of an event is a short queue of steps, so it never
+  the image sink of the source gave them), widow and orphan control (a line or two go to the
+  next page so that no page ends with the first line of a block alone or starts with its last
+  line alone), headings (`Role::Heading`) kept with the block after them, four lines at most,
+  with chapters and anchors going along with their lines, and a page limit per batch after
+  which it continues exactly where it stopped. The work of an event is a short queue of steps, so it never
   keeps borrowed event text and the batch size does not change the pages. A failing source stops
   the batch, and `last_error` keeps its error until the next one (a source stopped by
   `should_abort` leaves none). Where the formats differ, the
@@ -66,10 +72,13 @@ own page cache).
   limit and a `should_abort` callback, `has_more_content`, `progress` and `sections`
   (`Section`: the first page and title of a chapter).
 - `LayoutSettings`: the reader's settings the paginator lays out by (line compression, indent,
-  paragraph spacing, alignment, hyphenation, viewport); the font is the measure of each batch.
-  `LAYOUT_VERSION` changes whenever the crate lays the same words out differently or gives the
-  pages other starts, so that a page cache keyed on it (the reader's `RenderConfig::cache_key` in
-  paperust-app) does not reuse pages of an older layout.
+  paragraph spacing, alignment, hyphenation, viewport, typesetting); the font is the measure of
+  each batch. `LAYOUT_VERSION` (3) changes whenever the crate lays the same words out
+  differently or gives the pages other starts, so that a page cache keyed on it (the reader's
+  `RenderConfig::cache_key` in paperust-app) does not reuse pages of an older layout.
+  `Typesetting` has a switch per rule of version 3 (`hyphen_flag`, `spread_leftover`,
+  `indent_box`, `widows_orphans`, `keep_with_next`): `CURRENT` turns them all on,
+  `VERSION_2` gives the pages of version 2, and a test can turn on one rule alone.
 
 ## Limits and security
 
@@ -119,6 +128,11 @@ impl TextMeasure for Monospace {
     fn line_height(&self) -> i32 {
         20
     }
+
+    /// An en space a character wide, an em space two.
+    fn indent_width(&self, level: u8) -> i32 {
+        8 * i32::from(level.min(3))
+    }
 }
 
 fn main() {
@@ -137,8 +151,12 @@ fn main() {
 
     // Each line with the positions of its first and last word.
     let mut lines = Vec::new();
-    let finished =
-        block.layout_and_extract_lines(&context, &mut |line, span| lines.push((line, span)), true, &mut || false);
+    let finished = block.layout_and_extract_lines(
+        &context,
+        &mut |line, info| lines.push((line, info.words)),
+        true,
+        &mut || false,
+    );
     assert!(finished && block.is_empty());
     for (line, span) in &lines {
         let words: Vec<_> = line.words.iter().map(|word| String::from_utf8_lossy(&word.text)).collect();
@@ -191,7 +209,9 @@ tests in `src/` cover the shaped measure and line breaking.
 `tests/paginator.rs` lays out scripted event sources with a monospace measure: batch sizes,
 every word placed once and inside the line, styles, alignment, page breaks, blocks left open,
 direction, language, failing and aborting sources, abort polls per soft break, pauses, line breaks, long paragraphs by both
-rules of `LongBlocks`, chapters, and the positions: every page starts at its first word or
+rules of `LongBlocks`, chapters, the typesetting rules (the indent, widows and orphans,
+headings kept with the next block, chapters and anchors carried with their lines), and the
+positions: every page starts at its first word or
 picture, the starts never go back (also after expanded text, CJK characters and pictures), and
 a page found by its start in another layout holds the word.
 
