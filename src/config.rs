@@ -51,23 +51,35 @@ pub struct Typesetting {
     /// with it, unless that would leave the page empty. Off, a page ends wherever its last line
     /// fits, as in version 2.
     pub widows_orphans: bool,
+    /// Keep with next: a heading does not end a page. When the first line of the block after a
+    /// heading goes to the next page (it does not fit, or [`Self::widows_orphans`] moves it),
+    /// the heading goes with it, and the headings right before that one too, four lines at
+    /// most, unless that would leave the page empty. Off, a heading may be the last line of a page, as in version 2.
+    pub keep_with_next: bool,
 }
 
 impl Typesetting {
     /// Every rule on: the pages of the current version.
-    pub const CURRENT: Self = Self { hyphen_flag: true, spread_leftover: true, indent_box: true, widows_orphans: true };
+    pub const CURRENT: Self =
+        Self { hyphen_flag: true, spread_leftover: true, indent_box: true, widows_orphans: true, keep_with_next: true };
 
     /// Every rule off: the pages of version 2.
-    pub const VERSION_2: Self =
-        Self { hyphen_flag: false, spread_leftover: false, indent_box: false, widows_orphans: false };
+    pub const VERSION_2: Self = Self {
+        hyphen_flag: false,
+        spread_leftover: false,
+        indent_box: false,
+        widows_orphans: false,
+        keep_with_next: false,
+    };
 
     /// The rules as bits, in a fixed order, for a cache key.
     pub fn bits(&self) -> u32 {
-        let Self { hyphen_flag, spread_leftover, indent_box, widows_orphans } = *self;
+        let Self { hyphen_flag, spread_leftover, indent_box, widows_orphans, keep_with_next } = *self;
         u32::from(hyphen_flag)
             | u32::from(spread_leftover) << 1
             | u32::from(indent_box) << 2
             | u32::from(widows_orphans) << 3
+            | u32::from(keep_with_next) << 4
     }
 }
 

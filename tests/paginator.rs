@@ -1281,3 +1281,56 @@ fn chapters_and_anchors_go_with_their_lines() {
         assert_eq!(paginator.anchor_page(0, "here"), Some(1), "batches of {batch}");
     }
 }
+
+/// Five lines fill a page of the test layout, a full line of space between blocks.
+#[test]
+fn a_heading_goes_to_the_next_page_with_the_block_after_it() {
+    let off = LayoutSettings { typesetting: Typesetting { keep_with_next: false, ..Typesetting::CURRENT }, ..config() };
+    let with = |before: usize, headings: &[&str], after: usize| {
+        let mut events = paragraphs(&[before]);
+        for name in headings {
+            events.extend(heading(&format!("{name} word word word")));
+        }
+        events.extend(paragraphs(&[0, after]));
+        events
+    };
+    // The block after the heading starts the next page: the heading goes with it.
+    let events = with(3, &["h0"], 2);
+    assert_eq!(
+        line_starts(&paginate(events.clone(), off.clone(), 0)),
+        [vec!["p0l0", "p0l1", "p0l2", "h0"], vec!["p1l0", "p1l1"]]
+    );
+    assert_eq!(line_starts(&paginate(events, config(), 0)), [vec!["p0l0", "p0l1", "p0l2"], vec!["h0", "p1l0", "p1l1"]]);
+    // The orphan rule takes the first line of the block after the heading along: the heading too.
+    let events = with(1, &["h0"], 4);
+    assert_eq!(
+        line_starts(&paginate(events.clone(), off.clone(), 0)),
+        [vec!["p0l0", "h0"], vec!["p1l0", "p1l1", "p1l2", "p1l3"]]
+    );
+    let pages = paginate(events.clone(), config(), 0);
+    assert_eq!(line_starts(&pages), [vec!["p0l0"], vec!["h0", "p1l0", "p1l1"], vec!["p1l2", "p1l3"]]);
+    for batch in [1, 2] {
+        assert_eq!(paginate(events.clone(), config(), batch), pages, "batches of {batch}");
+    }
+    assert_starts(&events, &pages);
+    // Headings in a row go together.
+    let events = with(1, &["h0", "h1"], 3);
+    assert_eq!(
+        line_starts(&paginate(events.clone(), off, 0)),
+        [vec!["p0l0", "h0", "h1"], vec!["p1l0", "p1l1", "p1l2"]]
+    );
+    assert_eq!(
+        line_starts(&paginate(events, config(), 0)),
+        [vec!["p0l0"], vec!["h0", "h1", "p1l0"], vec!["p1l1", "p1l2"]]
+    );
+    // A heading of more than four lines is text: it stays.
+    let mut events = paragraphs(&[1]);
+    events.extend(heading(&["h0 word word word"; 5].join(" ")));
+    events.extend(paragraphs(&[0, 1]));
+    let tall = LayoutSettings { viewport_height: 160, ..config() };
+    let lines = vec!["p0l0", "h0", "word", "word", "word", "word"];
+    assert_eq!(line_starts(&paginate(events, tall, 0)), [lines, vec!["p1l0"]]);
+    // A page of headings keeps them: nothing stays behind to go.
+    let events = with(0, &["h0", "h1", "h2"], 1);
+    assert_eq!(line_starts(&paginate(events, config(), 0))[0], ["h0", "h1", "h2"]);
+}
