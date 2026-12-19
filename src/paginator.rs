@@ -773,7 +773,8 @@ impl Anchors {
 pub struct Paginator {
     settings: LayoutSettings,
     hyphenator: Hyphenator,
-    rtl: bool,
+    /// The direction of the blocks, as the last [`Event::Direction`] left it.
+    direction: Direction,
     /// The HTML rules ([`Paginator::with_html_blocks`]).
     html: bool,
     sheet: Sheet,
@@ -835,7 +836,7 @@ impl Paginator {
         Self {
             settings,
             hyphenator: Hyphenator::new(),
-            rtl: false,
+            direction: Direction::Auto,
             html: false,
             sheet: Sheet::default(),
             open: None,
@@ -1058,9 +1059,9 @@ impl Paginator {
                 }
             }
             Event::Direction(direction) => {
-                self.rtl = direction == Direction::Rtl;
+                self.direction = direction;
                 if let Some(block) = self.block.as_mut() {
-                    block.set_rtl(self.rtl);
+                    block.set_direction(direction);
                 }
             }
             Event::BlockStart(block) => {
@@ -1245,9 +1246,16 @@ impl Paginator {
     }
 
     fn new_block(&self, block: Block) -> ParsedText {
-        ParsedText::new(self.block_style(block.align), self.settings.indent_level, self.settings.hyphenation, self.rtl)
-            .with_typesetting(self.settings.typesetting)
-            .with_indent(block.indent)
+        let mut text = ParsedText::new(
+            self.block_style(block.align),
+            self.settings.indent_level,
+            self.settings.hyphenation,
+            false,
+        )
+        .with_typesetting(self.settings.typesetting)
+        .with_indent(block.indent);
+        text.set_direction(self.direction);
+        text
     }
 
     /// Runs the queued steps until the queue is empty or the batch has to stop.

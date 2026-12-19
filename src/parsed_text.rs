@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::ops::RangeInclusive;
 
-use paperust_doc::SourcePos;
+use paperust_doc::{Direction, SourcePos};
 use paperust_fonts::Style;
 use paperust_hyphen::Hyphenator;
 use paperust_text::bidi::{self, Context, Dir};
@@ -251,7 +251,11 @@ pub struct ParsedText {
     /// laid out ([`Typesetting::indent_box`]).
     indent: i32,
     hyphenation: bool,
+    /// Right to left, as the source said ([`Direction::Rtl`]).
     rtl: bool,
+    /// Left to right, as the source said ([`Direction::Ltr`]): the first strong letter does
+    /// not turn the paragraph.
+    ltr: bool,
     /// The paragraph level of bidi once the first line is laid out: 1 right to left, 0 left to
     /// right ([`Typesetting::bidi`]).
     level: Option<u8>,
@@ -274,6 +278,7 @@ impl ParsedText {
             indent: 0,
             hyphenation,
             rtl,
+            ltr: false,
             level: None,
             typesetting: Typesetting::CURRENT,
             lines_out: false,
@@ -307,8 +312,10 @@ impl ParsedText {
         self.style
     }
 
-    pub fn set_rtl(&mut self, rtl: bool) {
-        self.rtl = rtl;
+    /// The direction of the block's paragraphs, as the source said: `Auto` takes it from the
+    /// first strong letter.
+    pub fn set_direction(&mut self, direction: Direction) {
+        (self.rtl, self.ltr) = (direction == Direction::Rtl, direction == Direction::Ltr);
     }
 
     /// Number of words waiting for layout.
@@ -403,11 +410,15 @@ impl ParsedText {
         at(start)
     }
 
-    /// The paragraph level of bidi: 1 for a right-to-left block (its `Direction` event), else
-    /// that of its first strong character (rules P2 and P3), fixed once its first line is out.
+    /// The paragraph level of bidi: 1 for a right-to-left block, 0 for a left-to-right one
+    /// (their `Direction` event), else that of its first strong character (rules P2 and P3),
+    /// fixed once its first line is out.
     fn paragraph_level(&self) -> u8 {
         if self.rtl {
             return 1;
+        }
+        if self.ltr {
+            return 0;
         }
         self.level.unwrap_or_else(|| self.words.iter().find_map(|word| bidi::paragraph_level(&word.text)).unwrap_or(0))
     }
@@ -427,8 +438,10 @@ impl ParsedText {
         let mut contexts = Vec::with_capacity(self.words.len());
         let mut firsts = Vec::with_capacity(self.words.len());
         let (mut strong, mut before) = (paragraph.strong, paragraph.before);
-        for word in &self.words {
-            let context = Context { strong, before, after: paragraph.after };
+        for (index, word) in self.words.iter().enumerate() {
+            // Only the first word of the block's first line starts the paragraph (W1).
+            let start = index == 0 && !self.lines_out;
+            let context = Context { start, strong, before, after: paragraph.after };
             let summary = bidi::summarize(&word.text, strong, &mut scratch).unwrap_or_default();
             (strong, before) = summary.after(&context);
             contexts.push(context);
@@ -590,6 +603,7 @@ impl ParsedText {
             window.indent_applied = self.indent_applied;
             window.indent = self.indent;
             window.lines_out = self.lines_out;
+            window.ltr = self.ltr;
             window.level = self.level.or_else(|| self.typesetting.bidi.then(|| self.paragraph_level()));
             window.words = std::mem::replace(&mut self.words, rest);
 
@@ -754,9 +768,14 @@ impl ParsedText {
             let (strong, before) = of_prefix.after(&whole);
             let of_suffix = bidi::summarize(&suffix, strong, &mut scratch).unwrap_or_default();
             let prefix_context = Context { after: of_suffix.first.unwrap_or(whole.after), ..whole };
-            let suffix_context = Context { strong, before, after: whole.after };
+            let suffix_context = Context { start: false, strong, before, after: whole.after };
             prefix_width =
                 Self::word_width(context.measure, &prefix, style, info.inserts_hyphen, Some((level, &prefix_context)));
+            // The prefix seen with the suffix after it can resolve otherwise than alone, and
+            // measure wider: then it does not fit after all.
+            if prefix_width > remaining_width {
+                return false;
+            }
             suffix_width = Self::word_width(context.measure, &suffix, style, false, Some((level, &suffix_context)));
             contexts[index] = prefix_context;
             contexts.insert(index + 1, suffix_context);
@@ -906,7 +925,9 @@ impl ParsedText {
         let LineGaps { gaps, style, free_space, .. } = self.line_gaps(&line, lines, width_sum, level == 1);
 
         // The units of the line in the order of the text, with their levels: the pieces, and
-        // between two words the space, of the direction around it (rule N1) or the paragraph's.
+        // between two words the space, of the direction around it (rule N1) or the paragraph's;
+        // between the pieces of a word broken without a space (glued), the gap is no character
+        // and goes with the lower of the pieces around it, so that it stays between them.
         enum Unit {
             Piece(usize),
             Gap(i32),
@@ -916,14 +937,19 @@ impl ParsedText {
         for (at, piece) in pieces.iter().enumerate() {
             if at > 0 && pieces[at - 1].0 != piece.0 {
                 let index = piece.0;
-                let (left, right) = (contexts[index].before, contexts[index - 1].after);
-                let dir = if left == right { left } else { Dir::of_level(level) };
-                let raise = match (dir, level % 2 == 1) {
-                    (Dir::Rtl, false) | (Dir::Ltr, true) => 1,
-                    _ => 0,
+                let gap_level = if self.words[index].glued() {
+                    pieces[at - 1].3.min(piece.3)
+                } else {
+                    let (left, right) = (contexts[index].before, contexts[index - 1].after);
+                    let dir = if left == right { left } else { Dir::of_level(level) };
+                    let raise = match (dir, level % 2 == 1) {
+                        (Dir::Rtl, false) | (Dir::Ltr, true) => 1,
+                        _ => 0,
+                    };
+                    level + raise
                 };
                 units.push(Unit::Gap(gaps[index - 1]));
-                levels.push(level + raise);
+                levels.push(gap_level);
             }
             units.push(Unit::Piece(at));
             levels.push(piece.3);
@@ -977,7 +1003,17 @@ impl ParsedText {
         page_width: i32,
         should_abort: &mut dyn FnMut() -> bool,
     ) -> bool {
-        let fits = |text: &[u8], style: Style, width: i32| context.measure.text_width(text, style) <= width;
+        // Measured as the layout measures the words: in pieces of one direction when the block
+        // has bidi. A piece sees the paragraph's direction around it rather than its neighbours,
+        // which can only resolve the neutrals at its ends otherwise; the layout measures again
+        // and cuts a piece that is still too wide.
+        let level = self.paragraph_level();
+        let rtl_block = level == 1 || self.words.iter().any(|word| Codepoints::new(&word.text).any(bidi::is_rtl));
+        let around = Context { start: false, ..Context::paragraph(level) };
+        let bidi = (self.typesetting.bidi && rtl_block).then_some((level, &around));
+        let fits = |text: &[u8], style: Style, width: i32| {
+            Self::word_width(context.measure, text, style, false, bidi) <= width
+        };
         // The first piece of the first word goes on the first line, after the indent box.
         let first_width = page_width - self.indent;
         let width_of = |index: usize, pieces: usize| if index == 0 && pieces == 0 { first_width } else { page_width };
@@ -1565,6 +1601,47 @@ mod tests {
         let mut block = block_with(BlockStyle::Left, true, "ab cd", Typesetting::VERSION_3);
         let lines = layout(&mut block, 300, &Hyphenator::new(), true);
         assert_eq!(placed(&lines), [[("ab".into(), 280, false), ("cd".into(), 250, false)]]);
+    }
+
+    /// A source's left to right holds against a first strong letter of Hebrew; `Auto` follows
+    /// the letter again.
+    #[test]
+    fn an_explicit_left_to_right_holds() {
+        let mut block = block_with(BlockStyle::Left, false, "אבג hello", BIDI);
+        block.set_direction(Direction::Ltr);
+        let lines = layout(&mut block, 300, &Hyphenator::new(), true);
+        assert_eq!(placed(&lines), [[("אבג".into(), 0, true), ("hello".into(), 40, false)]]);
+        let mut block = block_with(BlockStyle::Left, false, "אבג hello", BIDI);
+        block.set_direction(Direction::Auto);
+        let lines = layout(&mut block, 300, &Hyphenator::new(), true);
+        assert_eq!(placed(&lines), [[("אבג".into(), 270, true), ("hello".into(), 210, false)]]);
+    }
+
+    /// The gap between the pieces of a word broken without a space stays between them: in a
+    /// right-to-left line a number and the ideograph after it (fullwidth digits, and a percent
+    /// sign, held together) read from the left, glued, as a number alone would.
+    #[test]
+    fn glued_pieces_keep_their_gap_between_them() {
+        let both = Typesetting { bidi: true, cjk_breaks: true, ..Typesetting::VERSION_3 };
+        for rtl in [true, false] {
+            for (text, pieces) in
+                [("１２月", &["１２", "月"][..]), ("５０％増", &["５０％", "増"]), ("日１２月", &["日", "１２", "月"])]
+            {
+                let mut block = block_with(BlockStyle::Left, rtl, text, both);
+                let lines = layout(&mut block, 300, &Hyphenator::new(), true);
+                let start = if rtl { 300 - 10 * text.chars().count() as u16 } else { 0 };
+                let mut x = start;
+                let expected: Vec<(String, u16, bool)> = pieces
+                    .iter()
+                    .map(|piece| {
+                        let placed = (piece.to_string(), x, false);
+                        x += 10 * piece.chars().count() as u16;
+                        placed
+                    })
+                    .collect();
+                assert_eq!(placed(&lines), [expected], "{text} {rtl}");
+            }
+        }
     }
 
     /// A justified right-to-left line with Latin in it still ends at both edges.
