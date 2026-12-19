@@ -41,7 +41,7 @@ own page cache).
   [paperust-doc](https://github.com/paperust/paperust-doc). It pulls events from an `EventSource`
   and lays them out: a `ParsedText` per block (alignment from the event or the reader's setting,
   the first-line indent from the block's `indent` in pixels or else the setting, inline styles to font styles, the language's hyphenation patterns when
-  `LayoutSettings::hyphenation` is on, right-to-left from a `Direction` event on), the paragraph
+  `LayoutSettings::hyphenation` is on, the direction of a `Direction` event on: `Ltr`, `Rtl`, or `Auto`, each paragraph's own), the paragraph
   spacing after a block with words, line breaks, empty lines, page breaks (also a block's
   `break_before`, which starts a page unless the page is empty), chapters (`sections`: a
   `Chapter` event gets the page of its block's first line, a `ChapterStart` the page it starts
@@ -82,10 +82,11 @@ own page cache).
   `indent_box`, `widows_orphans`, `keep_with_next`) and of version 4: `fractional_advances` and
   `kerning` (the glyphs of a word spaced by the font's advances in sixteenths of a pixel and its
   kerning pairs), `advance_widths` (a word as wide as its advance rather than its ink), `bidi`
-  (the paragraph level from the `Direction` event or the first strong character, the words
+  (the paragraph level from a `Direction` of `Ltr` or `Rtl`, else the first strong character, the words
   resolved into levels by UAX #9 of paperust-text with the words around them, a word of two
   directions drawn in pieces of one (`LineWord::rtl`), each line reordered) and `cjk_breaks`
-  (CJK words broken at the opportunities of UAX #14 with kinsoku, their pieces glued);
+  (CJK words broken at the opportunities of UAX #14 with kinsoku, their pieces glued, the gap
+  between two pieces at the lower of their levels);
   `Typesetting::shaper` gives the measure and the renderer the same `TextShaper`. `CURRENT`
   (`VERSION_4`) turns every rule on, `VERSION_3` gives the pages of version 3, and a test can
   turn one rule off.
