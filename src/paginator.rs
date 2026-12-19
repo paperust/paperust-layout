@@ -25,7 +25,8 @@ use std::io;
 use std::ops::RangeInclusive;
 
 use paperust_doc::{
-    Align, Block, Direction, Event, EventSource, Image, ImageHandle, InlineStyle, Insets, MAX_RUN_BYTES, SourcePos,
+    Align, Block, Direction, Event, EventSource, Image, ImageHandle, InlineStyle, Insets, MAX_RUN_BYTES, Role,
+    SourcePos,
 };
 use paperust_fonts::Style;
 use paperust_hyphen::Hyphenator;
@@ -35,6 +36,11 @@ use crate::content::{ContentParser, MAX_SECTIONS, Section, push_title_word};
 use crate::measure::TextMeasure;
 use crate::page::{BlockStyle, Page, PageElement, TextLine};
 use crate::parsed_text::{LayoutContext, LineInfo, MAX_WORDS_PER_BLOCK, ParsedText};
+
+/// The most heading lines that go to the next page with the block after them
+/// ([`Typesetting::keep_with_next`]): more are text in a heading block, such as a heading left
+/// open by broken markup, which would empty the page.
+const MAX_KEPT_HEADING_LINES: usize = 4;
 
 /// `should_abort` is polled once per this many events, besides the polls of the line breaking.
 const EVENTS_PER_ABORT_CHECK: u32 = 1024;
@@ -179,7 +185,8 @@ impl Cut {
 }
 
 /// What the page being filled knows of its last lines, to keep lines together over a page break
-/// ([`Typesetting::widows_orphans`]). Lines only: a picture forgets it.
+/// ([`Typesetting::widows_orphans`], [`Typesetting::keep_with_next`]). Lines only: a picture
+/// forgets it.
 #[derive(Debug, Default, Clone, Copy)]
 struct Tail {
     /// The first line on this page of the piece of a block that the last line is of, and whether
@@ -187,6 +194,30 @@ struct Tail {
     piece: Option<(Cut, bool)>,
     /// The last line.
     last: Option<Cut>,
+    /// The first of the heading lines that end the page, if the last line is of a heading.
+    heading: Option<Cut>,
+    /// The first of the heading lines right before the first line of the piece, if there are.
+    kept: Option<Cut>,
+}
+
+impl Tail {
+    /// The same tail after the lines from `cut` on went to the next page: what went is there,
+    /// what stayed is gone.
+    fn after(self, cut: Cut) -> Self {
+        let went = |line: Option<Cut>| line.filter(|line| line.index >= cut.index).map(|line| line.after(cut));
+        Self {
+            piece: self.piece.map(|(piece, here)| {
+                if piece.index >= cut.index {
+                    (piece.after(cut), here)
+                } else {
+                    (Cut { index: 0, ..cut.after(cut) }, false)
+                }
+            }),
+            last: went(self.last),
+            heading: went(self.heading),
+            kept: went(self.kept),
+        }
+    }
 }
 
 /// The lines from the element `from` of the page `page` went to the next page.
@@ -231,13 +262,15 @@ impl Sheet {
         std::mem::take(&mut self.page)
     }
 
-    /// Notes the line just put at `index` on the page.
-    fn note_line(&mut self, index: usize, info: &LineInfo, y: i32) {
+    /// Notes the line just put at `index` on the page, a line of a heading if `heading`.
+    fn note_line(&mut self, index: usize, info: &LineInfo, y: i32, heading: bool) {
         let cut = Cut { index: u32::try_from(index).unwrap_or(u32::MAX), pos: *info.words.start(), y };
         if info.first || self.tail.piece.is_none() {
             self.tail.piece = Some((cut, info.first));
+            self.tail.kept = self.tail.heading.filter(|_| info.first);
         }
         self.tail.last = Some(cut);
+        self.tail.heading = if heading { Some(self.tail.heading.unwrap_or(cut)) } else { None };
     }
 
     /// Where the lines go to the next page together when the line `info` does not fit on this
@@ -261,6 +294,19 @@ impl Sheet {
                 cut = Some(piece);
             }
         }
+        if rules.keep_with_next {
+            let few = |from: Cut, to: usize| to - from.index() <= MAX_KEPT_HEADING_LINES;
+            if info.first {
+                // The first line of a block after headings: they go with it.
+                cut = self.tail.heading.filter(|heading| few(*heading, len)).or(cut);
+            } else if let (Some(went), Some((piece, true)), Some(kept)) = (cut, self.tail.piece, self.tail.kept)
+                && went.index == piece.index
+                && few(kept, piece.index())
+            {
+                // The first line of a block after headings goes: they go too.
+                cut = Some(kept);
+            }
+        }
         let cut = cut.filter(|cut| cut.index > 0)?;
         (self.y - cut.y + line_height <= height).then_some(cut)
     }
@@ -276,16 +322,7 @@ impl Sheet {
         }
         self.page.start = cut.pos.max(self.floor);
         self.y = y - cut.y;
-        self.tail = Tail {
-            piece: tail.piece.map(|(piece, here)| {
-                if piece.index >= cut.index {
-                    (piece.after(cut), here)
-                } else {
-                    (Cut { index: 0, ..cut.after(cut) }, false)
-                }
-            }),
-            last: tail.last.map(|last| last.after(cut)),
-        };
+        self.tail = tail.after(cut);
     }
 }
 
@@ -314,9 +351,10 @@ struct Placed {
 }
 
 impl Batch<'_> {
-    /// Adds a line, starting a new page when the current one is full, and taking lines of the
-    /// page before along to keep them with it ([`Typesetting::widows_orphans`]).
-    fn add_line(&mut self, sheet: &mut Sheet, line: TextLine, info: &LineInfo, x: i16) -> Placed {
+    /// Adds a line, of a heading if `heading`, starting a new page when the current one is full,
+    /// and taking lines of the page before along to keep them with it
+    /// ([`Typesetting::widows_orphans`], [`Typesetting::keep_with_next`]).
+    fn add_line(&mut self, sheet: &mut Sheet, line: TextLine, info: &LineInfo, x: i16, heading: bool) -> Placed {
         let mut placed = Placed { within_limit: true, moved: None };
         if sheet.y + self.line_height > self.viewport_height {
             let cut = sheet.cut(info, self.typesetting, self.line_height, self.viewport_height);
@@ -330,7 +368,7 @@ impl Batch<'_> {
         }
         let (index, y) = (sheet.page.elements.len(), sheet.y);
         sheet.push(PageElement::Line { line, x, y: y as i16 }, *info.words.start());
-        sheet.note_line(index, info, y);
+        sheet.note_line(index, info, y, heading);
         sheet.y += self.line_height;
         placed
     }
@@ -356,11 +394,13 @@ enum Drained {
 }
 
 /// Where the lines of a block go: the page being filled, the batch, the horizontal position of
-/// the lines, and the page of the block's first line and the anchors to bind, which the lines set.
+/// the lines, whether they are of a heading, and the page of the block's first line and the
+/// anchors to bind, which the lines set.
 struct Placing<'a, 'b> {
     sheet: &'a mut Sheet,
     batch: &'a mut Batch<'b>,
     x: i16,
+    heading: bool,
     first_page: &'a mut Option<BlockPage>,
     anchors: Option<&'a mut Anchors>,
     chapters: &'a mut Chapters,
@@ -446,14 +486,14 @@ fn drain(
     placing: Placing,
     should_abort: &mut dyn FnMut() -> bool,
 ) -> Drained {
-    let Placing { sheet, batch, x, first_page, mut anchors, chapters } = placing;
+    let Placing { sheet, batch, x, heading, first_page, mut anchors, chapters } = placing;
     let within_limit = Cell::new(true);
     let mut place = |line: TextLine, info: LineInfo, overflow: &mut Vec<SpannedLine>| {
         if !within_limit.get() {
             overflow.push((line, info));
             return;
         }
-        let placed = batch.add_line(sheet, line, &info, x);
+        let placed = batch.add_line(sheet, line, &info, x, heading);
         if !placed.within_limit {
             within_limit.set(false);
         }
@@ -1286,6 +1326,7 @@ impl Paginator {
                         batch,
                         // The HTML filler kept the left inset in 16 bits.
                         x: insets.left as i16,
+                        heading: matches!(self.open, Some(Block { role: Role::Heading(_), .. })),
                         first_page: &mut self.block_page,
                         anchors: self.anchors.as_deref_mut(),
                         chapters: &mut self.chapters,
