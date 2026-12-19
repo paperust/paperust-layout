@@ -18,4 +18,4 @@ pub use content::{ContentParser, MAX_SECTION_TITLE_BYTES, MAX_SECTIONS, Section}
 pub use measure::{FontMeasure, TextMeasure};
 pub use page::{BlockStyle, LineWord, Page, PageElement, TextLine};
 pub use paginator::{LongBlocks, Paginated, Paginator};
-pub use parsed_text::{LayoutContext, MAX_WORDS_PER_BLOCK, ParsedText};
+pub use parsed_text::{LayoutContext, LineInfo, MAX_WORDS_PER_BLOCK, ParsedText};

@@ -139,6 +139,17 @@ impl Word {
     }
 }
 
+/// Where a line is in its block, as the line breaking hands it out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineInfo {
+    /// The positions of its first and last words.
+    pub words: RangeInclusive<SourcePos>,
+    /// The first line of the block.
+    pub first: bool,
+    /// The last line of the block, as far as it has words.
+    pub last: bool,
+}
+
 /// What the layout needs besides the words.
 pub struct LayoutContext<'a> {
     pub measure: &'a dyn TextMeasure,
@@ -164,6 +175,10 @@ pub struct ParsedText {
     hyphenation: bool,
     rtl: bool,
     typesetting: Typesetting,
+    /// A line of the block was laid out.
+    lines_out: bool,
+    /// The words are the last of the block: false in a window of a longer block but the last.
+    final_window: bool,
 }
 
 impl ParsedText {
@@ -178,6 +193,8 @@ impl ParsedText {
             hyphenation,
             rtl,
             typesetting: Typesetting::CURRENT,
+            lines_out: false,
+            final_window: true,
         }
     }
 
@@ -287,7 +304,7 @@ impl ParsedText {
     pub fn layout_and_extract_lines(
         &mut self,
         context: &LayoutContext,
-        process_line: &mut dyn FnMut(TextLine, RangeInclusive<SourcePos>),
+        process_line: &mut dyn FnMut(TextLine, LineInfo),
         include_last_line: bool,
         should_abort: &mut dyn FnMut() -> bool,
     ) -> bool {
@@ -333,7 +350,7 @@ impl ParsedText {
     fn layout_in_windows(
         &mut self,
         context: &LayoutContext,
-        process_line: &mut dyn FnMut(TextLine, RangeInclusive<SourcePos>),
+        process_line: &mut dyn FnMut(TextLine, LineInfo),
         include_last_line: bool,
         should_abort: &mut dyn FnMut() -> bool,
     ) -> bool {
@@ -352,11 +369,13 @@ impl ParsedText {
                 .with_typesetting(self.typesetting);
             window.indent_applied = self.indent_applied;
             window.indent = self.indent;
+            window.lines_out = self.lines_out;
             window.words = std::mem::replace(&mut self.words, rest);
 
             // Only the final window honours `include_last_line`; earlier windows must emit their
             // last line, or a line in the middle of the paragraph would be dropped.
             let final_window = self.words.is_empty();
+            window.final_window = final_window && self.final_window;
             let include = if final_window { include_last_line } else { true };
             let ok = window.layout_and_extract_lines(context, process_line, include, should_abort);
             self.pending_window_words = if ok { 0 } else { window.words.len() };
@@ -364,6 +383,7 @@ impl ParsedText {
             // The indent may not have been consumed if the window was aborted before its first line.
             self.indent_applied = window.indent_applied;
             self.indent = window.indent;
+            self.lines_out = window.lines_out;
 
             // Take back the words the window did not consume: an abort, or a deferred last line.
             while let Some(word) = window.words.pop_back() {
@@ -506,7 +526,7 @@ impl ParsedText {
         space_width: i32,
         widths: &[u16],
         breaks: &[usize],
-        process_line: &mut dyn FnMut(TextLine, RangeInclusive<SourcePos>),
+        process_line: &mut dyn FnMut(TextLine, LineInfo),
     ) {
         let line_break = breaks[break_index];
         let last_break = if break_index > 0 { breaks[break_index - 1] } else { 0 };
@@ -539,7 +559,11 @@ impl ParsedText {
         let style = if self.rtl && self.style == BlockStyle::Left { BlockStyle::Right } else { self.style };
 
         let line: Vec<Word> = self.words.drain(..word_count).collect();
-        let span = line[0].pos()..=line[word_count - 1].pos();
+        let info = LineInfo {
+            words: line[0].pos()..=line[word_count - 1].pos(),
+            first: !std::mem::replace(&mut self.lines_out, true),
+            last: is_last_line && self.final_window,
+        };
         let attaches: Vec<bool> = line.iter().map(|word| is_attaching_punctuation(&word.text)).collect();
         let mut gap_after = |index: usize| {
             if index + 1 >= word_count {
@@ -578,7 +602,7 @@ impl ParsedText {
             }
         }
 
-        process_line(TextLine { words, style }, span);
+        process_line(TextLine { words, style }, info);
     }
 
     /// Splits words wider than the page into pieces that fit: at their soft hyphens if they have
@@ -747,7 +771,7 @@ mod tests {
         let mut lines = Vec::new();
         assert!(block.layout_and_extract_lines(
             &context,
-            &mut |line, span| lines.push((line, span)),
+            &mut |line, info| lines.push((line, info.words)),
             include_last,
             &mut || false
         ));

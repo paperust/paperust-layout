@@ -45,19 +45,29 @@ pub struct Typesetting {
     /// the text of the first word, as in version 2: a font without them draws `?`, and a
     /// right-to-left line has its indent on the left of its first word.
     pub indent_box: bool,
+    /// Widows and orphans: a page does not end with the first line of a paragraph (or of a piece
+    /// of one, after a line break or a picture) alone, and the next does not start with its last
+    /// line alone. The line before such a last line, or such a first line, goes to the next page
+    /// with it, unless that would leave the page empty. Off, a page ends wherever its last line
+    /// fits, as in version 2.
+    pub widows_orphans: bool,
 }
 
 impl Typesetting {
     /// Every rule on: the pages of the current version.
-    pub const CURRENT: Self = Self { hyphen_flag: true, spread_leftover: true, indent_box: true };
+    pub const CURRENT: Self = Self { hyphen_flag: true, spread_leftover: true, indent_box: true, widows_orphans: true };
 
     /// Every rule off: the pages of version 2.
-    pub const VERSION_2: Self = Self { hyphen_flag: false, spread_leftover: false, indent_box: false };
+    pub const VERSION_2: Self =
+        Self { hyphen_flag: false, spread_leftover: false, indent_box: false, widows_orphans: false };
 
     /// The rules as bits, in a fixed order, for a cache key.
     pub fn bits(&self) -> u32 {
-        let Self { hyphen_flag, spread_leftover, indent_box } = *self;
-        u32::from(hyphen_flag) | u32::from(spread_leftover) << 1 | u32::from(indent_box) << 2
+        let Self { hyphen_flag, spread_leftover, indent_box, widows_orphans } = *self;
+        u32::from(hyphen_flag)
+            | u32::from(spread_leftover) << 1
+            | u32::from(indent_box) << 2
+            | u32::from(widows_orphans) << 3
     }
 }
 
