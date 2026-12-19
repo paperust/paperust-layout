@@ -25,9 +25,9 @@ own page cache).
 - `LayoutContext` brings the measure, the `Hyphenator` of
   [paperust-hyphen](https://github.com/paperust/paperust-hyphen) and the viewport width.
 - `TextMeasure` is the font metrics trait; `FontMeasure` implements it over a `FontFamily` of
-  [paperust-fonts](https://github.com/paperust/paperust-fonts) as the renderer draws: the box of
-  the drawn glyphs, spaced by a `Spacing` (`FontMeasure::with_spacing`; whole-pixel advances
-  with `new`), with Arabic and Thai shaped.
+  [paperust-fonts](https://github.com/paperust/paperust-fonts) with the `Shaper` the renderer
+  draws with (`FontMeasure::with_shaper`; the shaping of version 3 with a `Spacing` with
+  `with_spacing`, with whole-pixel advances with `new`), so the two cannot drift.
 - `Page`, `PageElement` (a `Line` of `LineWord`s, or an `Image` with the path of a converted
   BMP), `TextLine`. A page has its `start`: the position in the source (`SourcePos` of
   paperust-doc) of its first word or picture. Every word has the position of its run plus its
