@@ -1,11 +1,17 @@
 //! Text measurement used by the layout.
 
-use paperust_fonts::{FontFamily, Run, Shaper, Spacing, Style, TextShaper};
+use paperust_fonts::{Dir, FontFamily, Run, Shaper, Spacing, Style, TextShaper};
 
 /// Metrics of the font a block is laid out with.
 pub trait TextMeasure {
     /// Width of a word in pixels.
     fn text_width(&self, text: &[u8], style: Style) -> i32;
+    /// Width of a run of one direction, a word or a piece of one ([`crate::Typesetting::bidi`]);
+    /// by default the width of the word, whatever its direction.
+    fn run_width(&self, text: &[u8], style: Style, dir: Dir) -> i32 {
+        let _ = dir;
+        self.text_width(text, style)
+    }
     /// Width of the space between words.
     fn space_width(&self) -> i32;
     /// Distance between baselines.
@@ -54,6 +60,10 @@ impl<'a> FontMeasure<'a> {
 impl TextMeasure for FontMeasure<'_> {
     fn text_width(&self, text: &[u8], style: Style) -> i32 {
         self.shaper.width(Run::ltr(text), self.family.font(style))
+    }
+
+    fn run_width(&self, text: &[u8], style: Style, dir: Dir) -> i32 {
+        self.shaper.width(Run::new(text, dir), self.family.font(style))
     }
 
     fn space_width(&self) -> i32 {
@@ -106,6 +116,28 @@ mod tests {
                 measure.text_width(word.as_bytes(), Style::Regular)
             );
         }
+    }
+
+    /// With advance widths a word is as wide as its advances; a right-to-left run as the same
+    /// letters, whatever their order.
+    #[test]
+    fn measures_by_the_advances_with_advance_widths() {
+        let regular = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/fonts/reader_small.epdfont"));
+        let family = &FontFamily::new(EpdFont::parse(regular).unwrap());
+        let shaper = TextShaper { spacing: Spacing::WHOLE, runs: true, advance_widths: true };
+        let measure = FontMeasure::with_shaper(family, shaper);
+        let font = family.font(Style::Regular);
+        let advance = |cp: char| i32::from(font.glyph(u32::from(cp)).unwrap().advance_x);
+        assert_eq!(measure.text_width(b"word", Style::Regular), "word".chars().map(advance).sum::<i32>());
+        assert_ne!(
+            measure.text_width(b"word", Style::Regular),
+            FontMeasure::new(family).text_width(b"word", Style::Regular)
+        );
+        // Arabic letters joined in a right-to-left run: Lam-Alef is one glyph.
+        assert_eq!(
+            measure.run_width("لا".as_bytes(), Style::Regular, Dir::Rtl),
+            i32::from(font.glyph(0xFEFB).unwrap().advance_x)
+        );
     }
 
     /// The indent is as wide as the spaces version 2 put into the first word.

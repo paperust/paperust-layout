@@ -6,7 +6,8 @@ use std::ops::RangeInclusive;
 use paperust_doc::SourcePos;
 use paperust_fonts::Style;
 use paperust_hyphen::Hyphenator;
-use paperust_text::{Codepoints, Scripts};
+use paperust_text::bidi::{self, Context, Dir};
+use paperust_text::{Codepoints, Scripts, linebreak};
 
 use crate::config::Typesetting;
 use crate::measure::{TextMeasure, indent_text};
@@ -101,6 +102,31 @@ fn push_codepoint(out: &mut Vec<u8>, cp: u32) {
     out.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
 }
 
+/// The pieces of one level of a word of a paragraph of `level` with `context` around it, as
+/// byte ranges with their level, in the order of the text. A word longer than the levels can
+/// be resolved for (more code points than bytes, which cannot be) is one piece.
+fn bidi_pieces(text: &[u8], level: u8, context: &Context) -> Vec<(usize, usize, u8)> {
+    let mut levels = vec![0; text.len()];
+    let Some(count) = bidi::resolve(text, level, context, &mut levels) else {
+        return vec![(0, text.len(), level)];
+    };
+    let mut pieces: Vec<(usize, usize, u8)> = Vec::new();
+    let mut codepoints = Codepoints::new(text);
+    for &cp_level in &levels[..count] {
+        let start = text.len() - codepoints.rest().len();
+        codepoints.next();
+        let end = text.len() - codepoints.rest().len();
+        match pieces.last_mut() {
+            Some(last) if last.2 == cp_level => last.1 = end,
+            _ => pieces.push((start, end, cp_level)),
+        }
+    }
+    if pieces.is_empty() {
+        pieces.push((0, text.len(), level));
+    }
+    pieces
+}
+
 #[derive(Debug, Clone)]
 struct Word {
     text: Vec<u8>,
@@ -110,14 +136,32 @@ struct Word {
     /// a line end, or because it is wider than the line, keep the position of the word.
     spine: u16,
     byte: u32,
-    /// The first piece of a word split at a line end, shown with a hyphen after it; the rest of
-    /// the word is the next word, so an interrupted layout joins the two again.
-    hyphen_after: bool,
+    /// [`HYPHEN_AFTER`] and [`GLUED`], in one byte so that a word takes no more room.
+    flags: u8,
 }
+
+/// The first piece of a word split at a line end, shown with a hyphen after it; the rest of the
+/// word is the next word, so an interrupted layout joins the two again.
+const HYPHEN_AFTER: u8 = 1;
+/// A piece of a word split at a break opportunity inside it ([`Typesetting::cjk_breaks`]): no
+/// space before it, but a line may start with it.
+const GLUED: u8 = 2;
 
 impl Word {
     fn new(text: Vec<u8>, style: Style, pos: SourcePos) -> Self {
-        Self { text, style, spine: pos.spine, byte: pos.byte, hyphen_after: false }
+        Self { text, style, spine: pos.spine, byte: pos.byte, flags: 0 }
+    }
+
+    fn hyphen_after(&self) -> bool {
+        self.flags & HYPHEN_AFTER != 0
+    }
+
+    fn set_hyphen_after(&mut self, on: bool) {
+        self.flags = if on { self.flags | HYPHEN_AFTER } else { self.flags & !HYPHEN_AFTER };
+    }
+
+    fn glued(&self) -> bool {
+        self.flags & GLUED != 0
     }
 
     fn pos(&self) -> SourcePos {
@@ -131,8 +175,9 @@ impl Word {
 
     /// The text as it is drawn: with its hyphen, if it has one.
     fn into_shown(self) -> Vec<u8> {
+        let hyphen = self.hyphen_after();
         let mut text = self.text;
-        if self.hyphen_after {
+        if hyphen {
             text.push(b'-');
         }
         text
@@ -148,6 +193,36 @@ pub struct LineInfo {
     pub first: bool,
     /// The last line of the block, as far as it has words.
     pub last: bool,
+}
+
+/// The breaks and widths of the lines of a pass.
+struct Lines<'a> {
+    breaks: &'a [usize],
+    widths: &'a [u16],
+    page_width: i32,
+    space_width: i32,
+}
+
+/// A line among the words of a pass.
+struct LineSpan {
+    /// Its first word, from the start of the pass.
+    start: usize,
+    count: usize,
+    /// The indent before its first word.
+    indent: i32,
+    /// The last line of the pass.
+    last: bool,
+}
+
+/// The gaps of a line ([`ParsedText::line_gaps`]).
+struct LineGaps {
+    /// The space after each word but the last.
+    gaps: Vec<i32>,
+    style: BlockStyle,
+    /// The space between words, of a justified line or not.
+    spacing: i32,
+    /// What the words and their natural spaces leave of the line.
+    free_space: i32,
 }
 
 /// What the layout needs besides the words.
@@ -177,6 +252,9 @@ pub struct ParsedText {
     indent: i32,
     hyphenation: bool,
     rtl: bool,
+    /// The paragraph level of bidi once the first line is laid out: 1 right to left, 0 left to
+    /// right ([`Typesetting::bidi`]).
+    level: Option<u8>,
     typesetting: Typesetting,
     /// A line of the block was laid out.
     lines_out: bool,
@@ -196,6 +274,7 @@ impl ParsedText {
             indent: 0,
             hyphenation,
             rtl,
+            level: None,
             typesetting: Typesetting::CURRENT,
             lines_out: false,
             final_window: true,
@@ -253,6 +332,9 @@ impl ParsedText {
         if word.is_empty() {
             return pos;
         }
+        if self.typesetting.cjk_breaks {
+            return self.add_word_with_breaks(word, style, pos);
+        }
         if !Codepoints::new(&word).any(is_cjk) {
             self.words.push_back(Word::new(word, style, pos));
             return pos;
@@ -288,6 +370,112 @@ impl ParsedText {
         self.words.back().map_or(pos, Word::pos)
     }
 
+    /// [`Self::add_word`] by [`Typesetting::cjk_breaks`]: a word with ideographic characters
+    /// is split at its break opportunities (`paperust_text::linebreak`), each piece at its own
+    /// offset and glued to the piece before it.
+    fn add_word_with_breaks(&mut self, word: Vec<u8>, style: Style, pos: SourcePos) -> SourcePos {
+        if !Codepoints::new(&word).any(linebreak::is_ideographic) {
+            self.words.push_back(Word::new(word, style, pos));
+            return pos;
+        }
+        let at = |offset: usize| {
+            let offset = u32::try_from(offset).unwrap_or(u32::MAX);
+            SourcePos::new(pos.spine, pos.byte.saturating_add(offset))
+        };
+        let (mut start, mut previous) = (0, None);
+        let mut codepoints = Codepoints::new(&word);
+        loop {
+            let offset = word.len() - codepoints.rest().len();
+            let Some(cp) = codepoints.next() else { break };
+            if let Some(before) = previous
+                && linebreak::break_between(before, cp)
+            {
+                let mut piece = Word::new(word[start..offset].to_vec(), style, at(start));
+                piece.flags |= if start > 0 { GLUED } else { 0 };
+                self.words.push_back(piece);
+                start = offset;
+            }
+            previous = Some(cp);
+        }
+        let mut piece = Word::new(word[start..].to_vec(), style, at(start));
+        piece.flags |= if start > 0 { GLUED } else { 0 };
+        self.words.push_back(piece);
+        at(start)
+    }
+
+    /// The paragraph level of bidi: 1 for a right-to-left block (its `Direction` event), else
+    /// that of its first strong character (rules P2 and P3), fixed once its first line is out.
+    fn paragraph_level(&self) -> u8 {
+        if self.rtl {
+            return 1;
+        }
+        self.level.unwrap_or_else(|| self.words.iter().find_map(|word| bidi::paragraph_level(&word.text)).unwrap_or(0))
+    }
+
+    /// The context of every word for bidi ([`Typesetting::bidi`]): what it sees of the words
+    /// around it, so that resolving it alone gives the levels of the paragraph. `None` for a
+    /// block that needs none: left to right, without a right-to-left character.
+    fn bidi_contexts(&self, level: u8) -> Option<Vec<Context>> {
+        if !self.typesetting.bidi
+            || (level == 0 && !self.words.iter().any(|word| Codepoints::new(&word.text).any(bidi::is_rtl)))
+        {
+            return None;
+        }
+        let paragraph = Context::paragraph(level);
+        let longest = self.words.iter().map(|word| word.text.len()).max().unwrap_or(0);
+        let mut scratch = vec![0; longest];
+        let mut contexts = Vec::with_capacity(self.words.len());
+        let mut firsts = Vec::with_capacity(self.words.len());
+        let (mut strong, mut before) = (paragraph.strong, paragraph.before);
+        for word in &self.words {
+            let context = Context { strong, before, after: paragraph.after };
+            let summary = bidi::summarize(&word.text, strong, &mut scratch).unwrap_or_default();
+            (strong, before) = summary.after(&context);
+            contexts.push(context);
+            firsts.push(summary.first);
+        }
+        let mut after = paragraph.after;
+        for (context, first) in contexts.iter_mut().zip(firsts).rev() {
+            context.after = after;
+            after = first.unwrap_or(after);
+        }
+        Some(contexts)
+    }
+
+    /// The width of a word with its context of bidi: the sum of its pieces of one level, each
+    /// measured in its direction, the shown hyphen with the last; without a context, the word.
+    fn word_width(
+        measure: &dyn TextMeasure,
+        text: &[u8],
+        style: Style,
+        hyphen: bool,
+        bidi: Option<(u8, &Context)>,
+    ) -> i32 {
+        let Some((level, context)) = bidi else {
+            if hyphen {
+                let mut shown = text.to_vec();
+                shown.push(b'-');
+                return measure.text_width(&shown, style);
+            }
+            return measure.text_width(text, style);
+        };
+        let pieces = bidi_pieces(text, level, context);
+        pieces
+            .iter()
+            .enumerate()
+            .map(|(index, &(start, end, piece_level))| {
+                let dir = Dir::of_level(piece_level);
+                if hyphen && index + 1 == pieces.len() {
+                    let mut shown = text[start..end].to_vec();
+                    shown.push(b'-');
+                    measure.run_width(&shown, style, dir)
+                } else {
+                    measure.run_width(&text[start..end], style, dir)
+                }
+            })
+            .sum()
+    }
+
     /// Joins the pieces of words that an interrupted layout split at line ends.
     fn rejoin_interrupted_words(&mut self) {
         // Version 2 marked the pieces with a soft hyphen at their end, and so took a word of the
@@ -295,13 +483,13 @@ impl ParsedText {
         let marked = |word: &Word| !self.typesetting.hyphen_flag && word.text.ends_with(SOFT_HYPHEN);
         let mut index = 0;
         while index < self.words.len() {
-            if index + 1 < self.words.len() && (self.words[index].hyphen_after || marked(&self.words[index])) {
+            if index + 1 < self.words.len() && (self.words[index].hyphen_after() || marked(&self.words[index])) {
                 let Some(next) = self.words.remove(index + 1) else { break };
                 let word = &mut self.words[index];
-                if !word.hyphen_after {
+                if !word.hyphen_after() {
                     word.text.truncate(word.text.len() - SOFT_HYPHEN.len());
                 }
-                word.hyphen_after = next.hyphen_after;
+                word.set_hyphen_after(next.hyphen_after());
                 word.text.extend_from_slice(&next.text);
                 if index + 1 < self.pending_window_words {
                     self.pending_window_words -= 1;
@@ -349,8 +537,12 @@ impl ParsedText {
             return false;
         }
 
-        let mut widths = self.calculate_word_widths(context);
-        let Some(breaks) = self.line_breaks(context, page_width, space_width, &mut widths, should_abort) else {
+        let level = self.paragraph_level();
+        let mut contexts = self.bidi_contexts(level);
+        let mut widths = self.calculate_word_widths(context, level, contexts.as_deref());
+        let Some(breaks) =
+            self.line_breaks(context, page_width, space_width, &mut widths, level, &mut contexts, should_abort)
+        else {
             return false;
         };
         if should_abort() {
@@ -362,7 +554,14 @@ impl ParsedText {
             if should_abort() {
                 return false;
             }
-            self.extract_line(index, page_width, space_width, &widths, &breaks, process_line);
+            let lines = Lines { breaks: &breaks, widths: &widths, page_width, space_width };
+            match &contexts {
+                Some(contexts) => self.extract_bidi_line(index, &lines, context.measure, level, contexts, process_line),
+                None => self.extract_line(index, &lines, process_line),
+            }
+            if self.typesetting.bidi {
+                self.level = Some(level);
+            }
         }
         true
     }
@@ -391,6 +590,7 @@ impl ParsedText {
             window.indent_applied = self.indent_applied;
             window.indent = self.indent;
             window.lines_out = self.lines_out;
+            window.level = self.level.or_else(|| self.typesetting.bidi.then(|| self.paragraph_level()));
             window.words = std::mem::replace(&mut self.words, rest);
 
             // Only the final window honours `include_last_line`; earlier windows must emit their
@@ -405,6 +605,7 @@ impl ParsedText {
             self.indent_applied = window.indent_applied;
             self.indent = window.indent;
             self.lines_out = window.lines_out;
+            self.level = window.level;
 
             // Take back the words the window did not consume: an abort, or a deferred last line.
             while let Some(word) = window.words.pop_back() {
@@ -444,54 +645,64 @@ impl ParsedText {
         }
     }
 
-    /// Measures every word without its soft hyphens and stores the stripped text.
-    fn calculate_word_widths(&mut self, context: &LayoutContext) -> Vec<u16> {
+    /// Measures every word without its soft hyphens and stores the stripped text; with bidi
+    /// contexts, by its pieces of one level.
+    fn calculate_word_widths(&mut self, context: &LayoutContext, level: u8, contexts: Option<&[Context]>) -> Vec<u16> {
         self.apply_indentation(context.measure);
         self.words
             .iter_mut()
-            .map(|word| {
+            .enumerate()
+            .map(|(index, word)| {
                 word.text = strip_soft_hyphens(&word.text);
-                context.measure.text_width(&word.text, word.style) as u16
+                let bidi = contexts.and_then(|contexts| contexts.get(index)).map(|context| (level, context));
+                Self::word_width(context.measure, &word.text, word.style, false, bidi) as u16
             })
             .collect()
     }
 
     /// Greedy line breaking: fills each line and, when the next word does not fit, tries to
     /// split it so that its beginning still fits. Returns the index after the last word of each
-    /// line, or `None` if aborted.
+    /// line, or `None` if aborted. A glued word has no space before it.
+    #[allow(clippy::too_many_arguments)]
     fn line_breaks(
         &mut self,
         context: &LayoutContext,
         page_width: i32,
         space_width: i32,
         widths: &mut Vec<u16>,
+        level: u8,
+        contexts: &mut Option<Vec<Context>>,
         should_abort: &mut dyn FnMut() -> bool,
     ) -> Option<Vec<usize>> {
         let mut breaks = Vec::new();
-        // The first word of a line has no space before it; the first line of the block may
-        // keep its indent before it.
+        // The first line of the block may keep its indent before its first word.
         let mut indent = self.indent;
-        let mut line_width = indent - space_width;
+        // The width of the line so far, with the indent, and its number of words.
+        let (mut line_width, mut count) = (indent, 0usize);
         let mut index = 0;
         while index < widths.len() {
             if index.is_multiple_of(200) && should_abort() {
                 return None;
             }
             let word_width = i32::from(widths[index]);
+            let gap = if self.words[index].glued() { 0 } else { space_width };
+            let before = if count == 0 { 0 } else { gap };
             // A line with a word in it.
-            if line_width + word_width + space_width > page_width && line_width - indent > 0 {
-                let remaining = page_width - line_width - space_width;
+            if line_width + before + word_width > page_width && line_width - indent > 0 {
+                let remaining = page_width - line_width - gap;
                 indent = 0;
-                if remaining > 0 && self.try_split_word_for_line_end(context, remaining, index, widths) {
+                if remaining > 0 && self.try_split_word_for_line_end(context, remaining, index, widths, level, contexts)
+                {
                     // The first piece ends this line; the rest starts the next one.
                     breaks.push(index + 1);
-                    line_width = -space_width;
+                    (line_width, count) = (0, 0);
                 } else {
                     breaks.push(index);
-                    line_width = word_width;
+                    (line_width, count) = (word_width, 1);
                 }
             } else {
-                line_width += word_width + space_width;
+                line_width += before + word_width;
+                count += 1;
             }
             index += 1;
         }
@@ -507,6 +718,8 @@ impl ParsedText {
         remaining_width: i32,
         index: usize,
         widths: &mut Vec<u16>,
+        level: u8,
+        contexts: &mut Option<Vec<Context>>,
     ) -> bool {
         if !self.hyphenation {
             return false;
@@ -515,121 +728,244 @@ impl ParsedText {
             let word = &self.words[index];
             (word.text.clone(), word.style)
         };
+        let whole = contexts.as_ref().and_then(|contexts| contexts.get(index)).copied();
+        let bidi = whole.as_ref().map(|context| (level, context));
+        let measure = |text: &[u8], hyphen: bool| Self::word_width(context.measure, text, style, hyphen, bidi);
         let breaks = context.hyphenator.break_offsets(&word, false);
         let fitting = rightmost_fit(
             &word,
             breaks.len(),
-            |i| context.measure.text_width(&word[..breaks[i].byte_offset], style) <= remaining_width,
+            |i| measure(&word[..breaks[i].byte_offset], false) <= remaining_width,
             |i| {
                 let info = breaks[i];
-                let prefix_width = if info.inserts_hyphen {
-                    let mut shown = word[..info.byte_offset].to_vec();
-                    shown.push(b'-');
-                    context.measure.text_width(&shown, style)
-                } else {
-                    context.measure.text_width(&word[..info.byte_offset], style)
-                };
+                let prefix_width = measure(&word[..info.byte_offset], info.inserts_hyphen);
                 (prefix_width <= remaining_width).then_some((info, prefix_width))
             },
         );
-        let Some((info, prefix_width)) = fitting else { return false };
+        let Some((info, mut prefix_width)) = fitting else { return false };
         let prefix = word[..info.byte_offset].to_vec();
         let suffix = word[info.byte_offset..].to_vec();
-        let suffix_width = context.measure.text_width(&suffix, style);
+        let mut suffix_width = measure(&suffix, false);
+        if let (Some(whole), Some(contexts)) = (whole, contexts.as_mut()) {
+            // The pieces see each other: the prefix the start of the suffix after it, the
+            // suffix the end of the prefix before it.
+            let mut scratch = vec![0; word.len()];
+            let of_prefix = bidi::summarize(&prefix, whole.strong, &mut scratch).unwrap_or_default();
+            let (strong, before) = of_prefix.after(&whole);
+            let of_suffix = bidi::summarize(&suffix, strong, &mut scratch).unwrap_or_default();
+            let prefix_context = Context { after: of_suffix.first.unwrap_or(whole.after), ..whole };
+            let suffix_context = Context { strong, before, after: whole.after };
+            prefix_width =
+                Self::word_width(context.measure, &prefix, style, info.inserts_hyphen, Some((level, &prefix_context)));
+            suffix_width = Self::word_width(context.measure, &suffix, style, false, Some((level, &suffix_context)));
+            contexts[index] = prefix_context;
+            contexts.insert(index + 1, suffix_context);
+        }
         let suffix = self.words[index].piece(suffix);
         // The hyphen is a flag, not text, so an interrupted layout can join the pieces again.
         self.words[index].text = prefix;
-        self.words[index].hyphen_after = info.inserts_hyphen;
+        self.words[index].set_hyphen_after(info.inserts_hyphen);
         self.words.insert(index + 1, suffix);
         widths[index] = prefix_width as u16;
         widths.insert(index + 1, suffix_width as u16);
         true
     }
 
-    /// Positions the words of one line, removes them from the block and emits the line.
-    fn extract_line(
-        &mut self,
-        break_index: usize,
-        page_width: i32,
-        space_width: i32,
-        widths: &[u16],
-        breaks: &[usize],
-        process_line: &mut dyn FnMut(TextLine, LineInfo),
-    ) {
-        let line_break = breaks[break_index];
-        let last_break = if break_index > 0 { breaks[break_index - 1] } else { 0 };
-        let word_count = line_break - last_break;
-        if word_count == 0 {
-            return;
-        }
-        let line_widths = &widths[last_break..line_break];
-        // The indent of the first line of the block, once.
-        let indent = if break_index == 0 { std::mem::take(&mut self.indent) } else { 0 };
-
-        // Punctuation that attaches to the previous word does not open a gap.
-        let width_sum: i32 = line_widths.iter().map(|width| i32::from(*width)).sum();
-        let gap_count =
-            self.words.iter().take(word_count).skip(1).filter(|word| !is_attaching_punctuation(&word.text)).count()
-                as i32;
-        let spare_space = page_width - indent - width_sum;
-        let is_last_line = break_index == breaks.len() - 1;
-        let justified = self.style == BlockStyle::Justified && !is_last_line && gap_count >= 1;
-        let spacing = if justified { spare_space / gap_count } else { space_width };
+    /// The gaps of a line: their number for justification (every gap but before attaching
+    /// punctuation) and the number of those that are spaces (not glued), the space each gap
+    /// gets, and the start of the line.
+    fn line_gaps(&self, line: &LineSpan, lines: &Lines, width_sum: i32, rtl: bool) -> LineGaps {
+        let words = self.words.iter().take(line.count);
+        let attaches: Vec<bool> = words.clone().map(|word| is_attaching_punctuation(&word.text)).collect();
+        let glued: Vec<bool> = words.map(Word::glued).collect();
+        let stretch = (1..line.count).filter(|index| !attaches[*index]).count() as i32;
+        let spaces = (1..line.count).filter(|index| !attaches[*index] && !glued[*index]).count() as i32;
+        let spare_space = lines.page_width - line.indent - width_sum;
+        let justified = self.style == BlockStyle::Justified && !line.last && stretch >= 1;
+        let spacing = if justified { spare_space / stretch } else { lines.space_width };
         // The pixels the division left over, one more to each of that many gaps, spread evenly.
-        let leftover = if justified && self.typesetting.spread_leftover { (spare_space % gap_count).max(0) } else { 0 };
+        let leftover = if justified && self.typesetting.spread_leftover { (spare_space % stretch).max(0) } else { 0 };
         let mut gaps_before = 0;
-        let mut next_gap = || {
-            gaps_before += 1;
-            spacing + leftover * gaps_before / gap_count - leftover * (gaps_before - 1) / gap_count
-        };
-
-        // Right-to-left text defaults to right alignment.
-        let style = if self.rtl && self.style == BlockStyle::Left { BlockStyle::Right } else { self.style };
-
-        let line: Vec<Word> = self.words.drain(..word_count).collect();
-        let info = LineInfo {
-            words: line[0].pos()..=line[word_count - 1].pos(),
-            first: !std::mem::replace(&mut self.lines_out, true),
-            last: is_last_line && self.final_window,
-        };
-        let attaches: Vec<bool> = line.iter().map(|word| is_attaching_punctuation(&word.text)).collect();
-        let mut gap_after = |index: usize| {
-            if index + 1 >= word_count {
-                spacing
-            } else if attaches[index + 1] {
+        let mut gaps = Vec::with_capacity(line.count);
+        for index in 1..line.count {
+            // No gap before attaching punctuation, nor before a glued piece unless justified.
+            gaps.push(if attaches[index] || (glued[index] && !justified) {
                 0
             } else {
-                next_gap()
-            }
-        };
+                gaps_before += 1;
+                spacing + leftover * gaps_before / stretch - leftover * (gaps_before - 1) / stretch
+            });
+        }
+        // The natural spaces of a line that is not justified, and of a justified one.
+        let natural = if justified { stretch * spacing } else { spaces * lines.space_width };
+        let free_space = (spare_space - natural).max(0);
+        // Right-to-left text defaults to right alignment.
+        let style = if rtl && self.style == BlockStyle::Left { BlockStyle::Right } else { self.style };
+        LineGaps { gaps, style, spacing, free_space }
+    }
+
+    /// The span of the line `break_index` among the words of the pass.
+    fn line_span(&mut self, break_index: usize, lines: &Lines) -> Option<LineSpan> {
+        let line_break = lines.breaks[break_index];
+        let last_break = if break_index > 0 { lines.breaks[break_index - 1] } else { 0 };
+        let count = line_break - last_break;
+        if count == 0 {
+            return None;
+        }
+        // The indent of the first line of the block, once.
+        let indent = if break_index == 0 { std::mem::take(&mut self.indent) } else { 0 };
+        Some(LineSpan { start: last_break, count, indent, last: break_index == lines.breaks.len() - 1 })
+    }
+
+    /// The line's place in its block, for the paginator.
+    fn line_info(&mut self, line: &[Word], last: bool) -> LineInfo {
+        LineInfo {
+            words: line[0].pos()..=line[line.len() - 1].pos(),
+            first: !std::mem::replace(&mut self.lines_out, true),
+            last: last && self.final_window,
+        }
+    }
+
+    /// Positions the words of one line, removes them from the block and emits the line.
+    fn extract_line(&mut self, break_index: usize, lines: &Lines, process_line: &mut dyn FnMut(TextLine, LineInfo)) {
+        let Some(line) = self.line_span(break_index, lines) else { return };
+        let (page_width, word_count, indent) = (lines.page_width, line.count, line.indent);
+        let line_widths = &lines.widths[line.start..line.start + word_count];
+        let width_sum: i32 = line_widths.iter().map(|width| i32::from(*width)).sum();
+        let LineGaps { gaps, style, spacing, free_space, .. } = self.line_gaps(&line, lines, width_sum, self.rtl);
+        let gap_after = |index: usize| gaps.get(index).copied().unwrap_or(spacing);
+
+        let words_of_line: Vec<Word> = self.words.drain(..word_count).collect();
+        let info = self.line_info(&words_of_line, line.last);
 
         let mut words = Vec::with_capacity(word_count);
         if self.rtl {
             let mut x = page_width - indent;
             if style == BlockStyle::Center {
-                x -= (spare_space - gap_count * spacing).max(0) / 2;
+                x -= free_space / 2;
             }
-            for (index, word) in line.into_iter().enumerate() {
+            for (index, word) in words_of_line.into_iter().enumerate() {
                 x = (x - i32::from(line_widths[index])).max(0);
                 let style = word.style;
-                words.push(LineWord { text: word.into_shown(), x: x as u16, style });
+                words.push(LineWord { text: word.into_shown(), x: x as u16, style, rtl: false });
                 x -= gap_after(index);
             }
         } else {
-            let free_space = (spare_space - gap_count * space_width).max(0);
             let mut x = indent
                 + match style {
                     BlockStyle::Right => free_space,
                     BlockStyle::Center => free_space / 2,
                     BlockStyle::Justified | BlockStyle::Left => 0,
                 };
-            for (index, word) in line.into_iter().enumerate() {
+            for (index, word) in words_of_line.into_iter().enumerate() {
                 let style = word.style;
-                words.push(LineWord { text: word.into_shown(), x: x.min(page_width) as u16, style });
+                words.push(LineWord { text: word.into_shown(), x: x.min(page_width) as u16, style, rtl: false });
                 x += i32::from(line_widths[index]) + gap_after(index);
             }
         }
 
+        process_line(TextLine { words, style }, info);
+    }
+
+    /// [`Self::extract_line`] with bidi: each word in its pieces of one level, measured again
+    /// in their directions, and the pieces and the spaces between the words reordered (rule
+    /// L2) from the start of the line, its right edge in a right-to-left paragraph. The words
+    /// of the line stay in the order of the text; their `x` give the order on the line.
+    fn extract_bidi_line(
+        &mut self,
+        break_index: usize,
+        lines: &Lines,
+        measure: &dyn TextMeasure,
+        level: u8,
+        contexts: &[Context],
+        process_line: &mut dyn FnMut(TextLine, LineInfo),
+    ) {
+        let Some(line) = self.line_span(break_index, lines) else { return };
+        let (page_width, word_count, indent) = (lines.page_width, line.count, line.indent);
+        let contexts = &contexts[line.start..line.start + word_count];
+        // The pieces of each word: its index, the range of its text, its level, its width.
+        let mut pieces: Vec<(usize, usize, usize, u8, i32)> = Vec::with_capacity(word_count);
+        let mut word_widths = vec![0; word_count];
+        for (index, word) in self.words.iter().take(word_count).enumerate() {
+            let of_word = bidi_pieces(&word.text, level, &contexts[index]);
+            let last = of_word.len() - 1;
+            for (piece, &(start, end, piece_level)) in of_word.iter().enumerate() {
+                let dir = Dir::of_level(piece_level);
+                let width = if piece == last && word.hyphen_after() {
+                    let mut shown = word.text[start..end].to_vec();
+                    shown.push(b'-');
+                    measure.run_width(&shown, word.style, dir)
+                } else {
+                    measure.run_width(&word.text[start..end], word.style, dir)
+                };
+                word_widths[index] += width;
+                pieces.push((index, start, end, piece_level, width));
+            }
+        }
+        let width_sum: i32 = word_widths.iter().sum();
+        let LineGaps { gaps, style, free_space, .. } = self.line_gaps(&line, lines, width_sum, level == 1);
+
+        // The units of the line in the order of the text, with their levels: the pieces, and
+        // between two words the space, of the direction around it (rule N1) or the paragraph's.
+        enum Unit {
+            Piece(usize),
+            Gap(i32),
+        }
+        let mut units = Vec::with_capacity(pieces.len() + word_count);
+        let mut levels = Vec::with_capacity(pieces.len() + word_count);
+        for (at, piece) in pieces.iter().enumerate() {
+            if at > 0 && pieces[at - 1].0 != piece.0 {
+                let index = piece.0;
+                let (left, right) = (contexts[index].before, contexts[index - 1].after);
+                let dir = if left == right { left } else { Dir::of_level(level) };
+                let raise = match (dir, level % 2 == 1) {
+                    (Dir::Rtl, false) | (Dir::Ltr, true) => 1,
+                    _ => 0,
+                };
+                units.push(Unit::Gap(gaps[index - 1]));
+                levels.push(level + raise);
+            }
+            units.push(Unit::Piece(at));
+            levels.push(piece.3);
+        }
+        bidi::reorder(&mut levels, &mut units);
+
+        let total: i32 = width_sum + gaps.iter().sum::<i32>();
+        let mut x = if level == 1 {
+            let right = page_width - indent - if style == BlockStyle::Center { free_space / 2 } else { 0 };
+            right - total
+        } else {
+            indent
+                + match style {
+                    BlockStyle::Right => free_space,
+                    BlockStyle::Center => free_space / 2,
+                    BlockStyle::Justified | BlockStyle::Left => 0,
+                }
+        };
+        let mut placed: Vec<(usize, i32)> = vec![(0, 0); pieces.len()];
+        for unit in &units {
+            match *unit {
+                Unit::Piece(at) => {
+                    placed[at] = (at, x);
+                    x += pieces[at].4;
+                }
+                Unit::Gap(width) => x += width,
+            }
+        }
+
+        let words_of_line: Vec<Word> = self.words.drain(..word_count).collect();
+        let info = self.line_info(&words_of_line, line.last);
+        let mut words = Vec::with_capacity(pieces.len());
+        for (at, &(index, start, end, piece_level, _)) in pieces.iter().enumerate() {
+            let word = &words_of_line[index];
+            let mut text = word.text[start..end].to_vec();
+            let last_piece = pieces.get(at + 1).is_none_or(|next| next.0 != index);
+            if last_piece && word.hyphen_after() {
+                text.push(b'-');
+            }
+            let x = placed[at].1.clamp(0, page_width);
+            words.push(LineWord { text, x: x as u16, style: word.style, rtl: piece_level % 2 == 1 });
+        }
         process_line(TextLine { words, style }, info);
     }
 
@@ -1129,5 +1465,106 @@ mod tests {
         let lines = layout(&mut block, 80, &Hyphenator::new(), true);
         // The first word ends 10 px from the right edge, the gap takes the rest of the line.
         assert_eq!(lines[0].words.iter().map(|word| word.x).collect::<Vec<_>>(), [40, 0]);
+    }
+
+    /// A block with one new rule of version 4 on.
+    fn block_with(style: BlockStyle, rtl: bool, words: &str, typesetting: Typesetting) -> ParsedText {
+        let mut block = ParsedText::new(style, 0, true, rtl).with_typesetting(typesetting);
+        let mut offset = 0;
+        for word in words.split(' ') {
+            if !word.is_empty() {
+                block.add_word(word.as_bytes().to_vec(), Style::Regular, SourcePos::new(0, offset as u32));
+            }
+            offset += word.len() + 1;
+        }
+        block
+    }
+
+    /// The words of each line with their places and directions.
+    fn placed(lines: &[TextLine]) -> Vec<Vec<(String, u16, bool)>> {
+        let word = |word: &LineWord| (String::from_utf8_lossy(&word.text).into_owned(), word.x, word.rtl);
+        lines.iter().map(|line| line.words.iter().map(word).collect()).collect()
+    }
+
+    const CJK: Typesetting = Typesetting { cjk_breaks: true, ..Typesetting::VERSION_3 };
+    const BIDI: Typesetting = Typesetting { bidi: true, ..Typesetting::VERSION_3 };
+
+    /// CJK text breaks at its opportunities, glued: no line starts with a full stop or a small
+    /// kana, none ends with an opening bracket, and the pieces have no space between them.
+    #[test]
+    fn cjk_breaks_follow_kinsoku_and_glue_the_pieces() {
+        let mut block = block_with(BlockStyle::Left, false, "日本語の文章です。これは「本」ちょっと", CJK);
+        let lines = layout(&mut block, 90, &Hyphenator::new(), true);
+        assert_eq!(texts(&lines), ["日 本 語 の 文 章 で す。", "こ れ は 「本」 ちょっ", "と"]);
+        // Glued: each piece right after the one before.
+        let xs: Vec<u16> = lines[0].words.iter().map(|word| word.x).collect();
+        assert_eq!(xs, [0, 10, 20, 30, 40, 50, 60, 70]);
+        // A justified line stretches the gaps between the pieces.
+        let mut block = block_with(BlockStyle::Justified, false, "日本語の文章です。これ", CJK);
+        let lines = layout(&mut block, 95, &Hyphenator::new(), true);
+        assert_eq!(lines[0].words.last().map(|word| word.x), Some(95 - 20));
+        // Off, every character is a word with a space before it.
+        let mut block = block_with(BlockStyle::Left, false, "日本。", Typesetting::VERSION_3);
+        let lines = layout(&mut block, 200, &Hyphenator::new(), true);
+        assert_eq!(placed(&lines), [[("日".into(), 0, false), ("本".into(), 20, false), ("。".into(), 40, false)]]);
+    }
+
+    /// Latin words and numbers in a right-to-left line read from the left, in their places.
+    #[test]
+    fn bidi_reorders_mixed_lines() {
+        let layout_rtl = |words: &str, rtl: bool| {
+            let mut block = block_with(BlockStyle::Left, rtl, words, BIDI);
+            placed(&layout(&mut block, 300, &Hyphenator::new(), true))
+        };
+        // The paragraph is right to left by its first strong character.
+        assert_eq!(
+            layout_rtl("אבג hello world דהו", false),
+            [[
+                ("אבג".into(), 270, true),
+                ("hello".into(), 150, false),
+                ("world".into(), 210, false),
+                ("דהו".into(), 110, true)
+            ]]
+        );
+        // A period after Latin at the end of a right-to-left line is drawn on its left: the word
+        // is drawn in two pieces.
+        assert_eq!(
+            layout_rtl("אבג world.", false),
+            [[("אבג".into(), 270, true), ("world".into(), 210, false), (".".into(), 200, true)]]
+        );
+        // Numbers apart read from the right.
+        assert_eq!(
+            layout_rtl("אבג 1 2", false),
+            [[("אבג".into(), 270, true), ("1".into(), 250, false), ("2".into(), 230, false)]]
+        );
+        // A left-to-right paragraph with a Hebrew phrase in it.
+        assert_eq!(
+            layout_rtl("He said אבג, דהו ok", false),
+            [[
+                ("He".into(), 0, false),
+                ("said".into(), 30, false),
+                ("אבג,".into(), 120, true),
+                ("דהו".into(), 80, true),
+                ("ok".into(), 170, false),
+            ]]
+        );
+        // A right-to-left paragraph of Latin words keeps them in order, from the right.
+        assert_eq!(layout_rtl("ab cd", true), [[("ab".into(), 250, false), ("cd".into(), 280, false)]]);
+        // Off: the words from the right in their order.
+        let mut block = block_with(BlockStyle::Left, true, "ab cd", Typesetting::VERSION_3);
+        let lines = layout(&mut block, 300, &Hyphenator::new(), true);
+        assert_eq!(placed(&lines), [[("ab".into(), 280, false), ("cd".into(), 250, false)]]);
+    }
+
+    /// A justified right-to-left line with Latin in it still ends at both edges.
+    #[test]
+    fn bidi_justifies_from_edge_to_edge() {
+        let mut block = block_with(BlockStyle::Justified, true, "אבג hello דהו world זחט", BIDI);
+        let lines = layout(&mut block, 150, &Hyphenator::new(), true);
+        let first = &lines[0].words;
+        let right =
+            first.iter().map(|word| i32::from(word.x) + 10 * word.text.len() as i32 / if word.rtl { 2 } else { 1 });
+        assert_eq!(first.iter().map(|word| word.x).min(), Some(0));
+        assert_eq!(right.max(), Some(150));
     }
 }
