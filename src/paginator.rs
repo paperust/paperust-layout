@@ -30,11 +30,11 @@ use paperust_doc::{
 use paperust_fonts::Style;
 use paperust_hyphen::Hyphenator;
 
-use crate::config::LayoutSettings;
+use crate::config::{LayoutSettings, Typesetting};
 use crate::content::{ContentParser, MAX_SECTIONS, Section, push_title_word};
 use crate::measure::TextMeasure;
 use crate::page::{BlockStyle, Page, PageElement, TextLine};
-use crate::parsed_text::{LayoutContext, MAX_WORDS_PER_BLOCK, ParsedText};
+use crate::parsed_text::{LayoutContext, LineInfo, MAX_WORDS_PER_BLOCK, ParsedText};
 
 /// `should_abort` is polled once per this many events, besides the polls of the line breaking.
 const EVENTS_PER_ABORT_CHECK: u32 = 1024;
@@ -158,6 +158,44 @@ enum Outcome {
     Aborted,
 }
 
+/// A line on the page being filled, where the lines from it on can go to the next page together:
+/// its index among the elements of the page, the position of its first word and its top.
+#[derive(Debug, Clone, Copy)]
+struct Cut {
+    index: u32,
+    pos: SourcePos,
+    y: i32,
+}
+
+impl Cut {
+    fn index(self) -> usize {
+        self.index as usize
+    }
+
+    /// The same line on the next page, where the lines from `cut` on went.
+    fn after(self, cut: Cut) -> Cut {
+        Cut { index: self.index - cut.index, pos: self.pos, y: self.y - cut.y }
+    }
+}
+
+/// What the page being filled knows of its last lines, to keep lines together over a page break
+/// ([`Typesetting::widows_orphans`]). Lines only: a picture forgets it.
+#[derive(Debug, Default, Clone, Copy)]
+struct Tail {
+    /// The first line on this page of the piece of a block that the last line is of, and whether
+    /// it is the first line of the piece.
+    piece: Option<(Cut, bool)>,
+    /// The last line.
+    last: Option<Cut>,
+}
+
+/// The lines from the element `from` of the page `page` went to the next page.
+#[derive(Debug, Clone, Copy)]
+struct Moved {
+    page: u32,
+    from: u32,
+}
+
 /// The page being filled.
 #[derive(Default)]
 struct Sheet {
@@ -167,6 +205,7 @@ struct Sheet {
     floor: SourcePos,
     /// The position of the last event taken, where a page without words or pictures starts.
     last: SourcePos,
+    tail: Tail,
 }
 
 impl Sheet {
@@ -175,6 +214,9 @@ impl Sheet {
     fn push(&mut self, element: PageElement, pos: SourcePos) {
         if self.page.elements.is_empty() {
             self.page.start = pos.max(self.floor);
+        }
+        if matches!(element, PageElement::Image { .. }) {
+            self.tail = Tail::default();
         }
         self.page.elements.push(element);
     }
@@ -185,7 +227,65 @@ impl Sheet {
             self.page.start = self.last.max(self.floor);
         }
         self.floor = self.page.start;
+        self.tail = Tail::default();
         std::mem::take(&mut self.page)
+    }
+
+    /// Notes the line just put at `index` on the page.
+    fn note_line(&mut self, index: usize, info: &LineInfo, y: i32) {
+        let cut = Cut { index: u32::try_from(index).unwrap_or(u32::MAX), pos: *info.words.start(), y };
+        if info.first || self.tail.piece.is_none() {
+            self.tail.piece = Some((cut, info.first));
+        }
+        self.tail.last = Some(cut);
+    }
+
+    /// Where the lines go to the next page together when the line `info` does not fit on this
+    /// one: none to go, or the first of them. What goes and that line must fit on the next
+    /// page, and something must stay on this one.
+    fn cut(&self, info: &LineInfo, rules: Typesetting, line_height: i32, height: i32) -> Option<Cut> {
+        let len = self.page.elements.len();
+        let at = |cut: Option<Cut>| cut.map_or(len, Cut::index);
+        let mut cut = None;
+        // The line continues the piece of the last line.
+        if rules.widows_orphans
+            && !info.first
+            && let Some((piece, here)) = self.tail.piece
+        {
+            // A widow: the last line of a piece takes the line before it along.
+            if info.last {
+                cut = self.tail.last;
+            }
+            // An orphan: the first line of a piece does not stay behind alone.
+            if here && at(cut) - piece.index() < 2 {
+                cut = Some(piece);
+            }
+        }
+        let cut = cut.filter(|cut| cut.index > 0)?;
+        (self.y - cut.y + line_height <= height).then_some(cut)
+    }
+
+    /// Puts the lines `carried` from `cut` on, which left the page before, at the top of this
+    /// fresh one, and the tail of the page before with them; `y` was the next line's place there.
+    fn carry(&mut self, cut: Cut, carried: Vec<PageElement>, tail: Tail, y: i32) {
+        self.page.elements = carried;
+        for element in &mut self.page.elements {
+            if let PageElement::Line { y, .. } = element {
+                *y -= cut.y as i16;
+            }
+        }
+        self.page.start = cut.pos.max(self.floor);
+        self.y = y - cut.y;
+        self.tail = Tail {
+            piece: tail.piece.map(|(piece, here)| {
+                if piece.index >= cut.index {
+                    (piece.after(cut), here)
+                } else {
+                    (Cut { index: 0, ..cut.after(cut) }, false)
+                }
+            }),
+            last: tail.last.map(|last| last.after(cut)),
+        };
     }
 }
 
@@ -201,21 +301,38 @@ struct Batch<'a> {
     total: u32,
     line_height: i32,
     viewport_height: i32,
+    typesetting: Typesetting,
+}
+
+/// How a line was put on a page.
+struct Placed {
+    /// False when the page limit of the batch is reached; the line is then already on the next
+    /// page.
+    within_limit: bool,
+    /// Lines that went to the next page with it.
+    moved: Option<Moved>,
 }
 
 impl Batch<'_> {
-    /// Adds a line whose first word is at `pos`, starting a new page when the current one is
-    /// full. Returns false when the page limit of this batch is reached; the line is then
-    /// already on the next page.
-    fn add_line(&mut self, sheet: &mut Sheet, line: TextLine, pos: SourcePos, x: i16) -> bool {
-        let mut within_limit = true;
+    /// Adds a line, starting a new page when the current one is full, and taking lines of the
+    /// page before along to keep them with it ([`Typesetting::widows_orphans`]).
+    fn add_line(&mut self, sheet: &mut Sheet, line: TextLine, info: &LineInfo, x: i16) -> Placed {
+        let mut placed = Placed { within_limit: true, moved: None };
         if sheet.y + self.line_height > self.viewport_height {
-            within_limit = self.complete_page(sheet);
+            let cut = sheet.cut(info, self.typesetting, self.line_height, self.viewport_height);
+            let (tail, y) = (sheet.tail, sheet.y);
+            let carried = cut.map(|cut| sheet.page.elements.split_off(cut.index()));
+            placed.within_limit = self.complete_page(sheet);
+            if let (Some(cut), Some(carried)) = (cut, carried) {
+                sheet.carry(cut, carried, tail, y);
+                placed.moved = Some(Moved { page: self.total - 1, from: cut.index });
+            }
         }
-        let y = sheet.y as i16;
-        sheet.push(PageElement::Line { line, x, y }, pos);
+        let (index, y) = (sheet.page.elements.len(), sheet.y);
+        sheet.push(PageElement::Line { line, x, y: y as i16 }, *info.words.start());
+        sheet.note_line(index, info, y);
         sheet.y += self.line_height;
-        within_limit
+        placed
     }
 
     /// Emits the page and starts the next; returns false when the page limit is reached.
@@ -244,12 +361,63 @@ struct Placing<'a, 'b> {
     sheet: &'a mut Sheet,
     batch: &'a mut Batch<'b>,
     x: i16,
-    first_page: &'a mut Option<u32>,
+    first_page: &'a mut Option<BlockPage>,
     anchors: Option<&'a mut Anchors>,
+    chapters: &'a mut Chapters,
 }
 
-/// A line with the positions of its first and last words.
-type SpannedLine = (TextLine, RangeInclusive<SourcePos>);
+/// The page of the first line of a block, and the index of that line on its page.
+#[derive(Debug, Clone, Copy)]
+struct BlockPage {
+    page: u32,
+    index: u32,
+}
+
+impl BlockPage {
+    /// The page of the line after the lines of a page went to the next.
+    fn moved(self, moved: Moved) -> Self {
+        if self.page == moved.page && self.index >= moved.from {
+            Self { page: self.page + 1, index: self.index - moved.from }
+        } else {
+            self
+        }
+    }
+}
+
+/// The chapters, and the lines of the page being filled on whose page each of the last starts,
+/// so that they go with a line to the next page.
+#[derive(Default)]
+struct Chapters {
+    sections: Vec<Section>,
+    /// For a chapter of the page being filled: its index in `sections` and where it starts.
+    marks: Vec<(u32, BlockPage)>,
+}
+
+impl Chapters {
+    /// Adds a chapter that starts at the element `at.index` of its page; false if there are
+    /// [`MAX_SECTIONS`] already.
+    fn add(&mut self, at: BlockPage, title: String) -> bool {
+        let room = self.sections.len() < MAX_SECTIONS;
+        if room {
+            self.marks.retain(|(_, mark)| mark.page >= at.page);
+            self.marks.push((self.sections.len() as u32, at));
+            self.sections.push(Section { page: at.page, title });
+        }
+        room
+    }
+
+    fn moved(&mut self, moved: Moved) {
+        for (section, at) in &mut self.marks {
+            *at = at.moved(moved);
+            if let Some(section) = self.sections.get_mut(*section as usize) {
+                section.page = at.page;
+            }
+        }
+    }
+}
+
+/// A line with where it is in its block.
+type SpannedLine = (TextLine, LineInfo);
 
 /// Lines of a block that its line breaking gave past the page limit, waiting for the next batch
 /// ([`Paginator::with_html_blocks`]). The line breaking of a block runs to its end, as it would
@@ -278,26 +446,35 @@ fn drain(
     placing: Placing,
     should_abort: &mut dyn FnMut() -> bool,
 ) -> Drained {
-    let Placing { sheet, batch, x, first_page, mut anchors } = placing;
+    let Placing { sheet, batch, x, first_page, mut anchors, chapters } = placing;
     let within_limit = Cell::new(true);
-    let mut place = |line: TextLine, span: RangeInclusive<SourcePos>, overflow: &mut Vec<SpannedLine>| {
+    let mut place = |line: TextLine, info: LineInfo, overflow: &mut Vec<SpannedLine>| {
         if !within_limit.get() {
-            overflow.push((line, span));
+            overflow.push((line, info));
             return;
         }
-        if !batch.add_line(sheet, line, *span.start(), x) {
+        let placed = batch.add_line(sheet, line, &info, x);
+        if !placed.within_limit {
             within_limit.set(false);
         }
-        first_page.get_or_insert(batch.total);
+        if let Some(moved) = placed.moved {
+            *first_page = first_page.map(|at| at.moved(moved));
+            chapters.moved(moved);
+            if let Some(anchors) = anchors.as_deref_mut() {
+                anchors.moved(moved);
+            }
+        }
+        let at = BlockPage { page: batch.total, index: sheet.page.elements.len() as u32 - 1 };
+        first_page.get_or_insert(at);
         if let Some(anchors) = anchors.as_deref_mut() {
-            anchors.bind_line(&span, batch.total);
+            anchors.bind_line(&info.words, at);
         }
     };
     if !overflow.lines.is_empty() {
         while within_limit.get()
-            && let Some((line, span)) = overflow.lines.pop()
+            && let Some((line, info)) = overflow.lines.pop()
         {
-            place(line, span, &mut Vec::new());
+            place(line, info, &mut Vec::new());
         }
         if !within_limit.get() && !overflow.lines.is_empty() {
             return Drained::Full;
@@ -315,7 +492,7 @@ fn drain(
     let past_limit = overflow.enabled;
     let completed = block.layout_and_extract_lines(
         context,
-        &mut |line, span| place(line, span, lines),
+        &mut |line, info| place(line, info, lines),
         include_last_line,
         &mut || !(past_limit || within_limit.get()) || should_abort(),
     );
@@ -391,6 +568,9 @@ struct Anchors {
     part_starts: Vec<u32>,
     /// The parts before this spine are laid out to their end.
     parts_done: u16,
+    /// For the anchors bound to a line of the page being filled: the index in `bound` and the
+    /// line.
+    lines: Vec<(u32, BlockPage)>,
 }
 
 impl Anchors {
@@ -442,9 +622,24 @@ impl Anchors {
     }
 
     /// Binds the anchors whose first word is in a line of words at these positions on `page`.
-    fn bind_line(&mut self, words: &RangeInclusive<SourcePos>, page: u32) {
+    fn bind_line(&mut self, words: &RangeInclusive<SourcePos>, at: BlockPage) {
         if !self.pending.is_empty() {
-            self.bind_where(page, |pending| pending.word.is_some_and(|word| words.contains(&word)));
+            let first = self.bound.len();
+            self.bind_where(at.page, |pending| pending.word.is_some_and(|word| words.contains(&word)));
+            // They go with the line if it goes to the next page.
+            self.lines.retain(|(_, line)| line.page >= at.page);
+            self.lines.extend((first..self.bound.len()).map(|bound| (bound as u32, at)));
+        }
+    }
+
+    /// The lines from the element `moved.from` of the page `moved.page` on went to the next page,
+    /// and the anchors bound to them with them.
+    fn moved(&mut self, moved: Moved) {
+        for (bound, line) in &mut self.lines {
+            *line = line.moved(moved);
+            if let Some(bound) = self.bound.get_mut(*bound as usize) {
+                bound.2 = line.page;
+            }
         }
     }
 
@@ -457,6 +652,7 @@ impl Anchors {
     fn bind_all(&mut self, page: u32) {
         self.bind_where(page, |_| true);
         self.pending = Vec::new();
+        self.lines = Vec::new();
         // Kept for the rest of the book: no room to spare.
         self.bound.shrink_to_fit();
     }
@@ -565,10 +761,10 @@ pub struct Paginator {
     /// Pages emitted since the start of the document.
     pages: u32,
     /// The page of the first line of the open block, once it has one.
-    block_page: Option<u32>,
+    block_page: Option<BlockPage>,
     /// The title of the chapter the open block starts, until its first line is placed.
     chapter: Option<String>,
-    sections: Vec<Section>,
+    chapters: Chapters,
     /// Anchors and parts, once an anchor came or with the HTML rules.
     anchors: Option<Box<Anchors>>,
     /// The spine of the last event taken: the part a page break ends.
@@ -610,7 +806,7 @@ impl Paginator {
             pages: 0,
             block_page: None,
             chapter: None,
-            sections: Vec::new(),
+            chapters: Chapters::default(),
             anchors: None,
             part: 0,
             part_open: false,
@@ -652,7 +848,7 @@ impl Paginator {
     /// The chapters so far, with the pages of their first lines counted from the start of the
     /// document.
     pub fn sections(&self) -> &[Section] {
-        &self.sections
+        &self.chapters.sections
     }
 
     /// The page of the anchor `id` in the file `spine`, once it is known ([`Event::Anchor`]).
@@ -744,6 +940,7 @@ impl Paginator {
             total: self.pages,
             line_height: self.settings.line_height(measure.line_height()),
             viewport_height: i32::from(self.settings.viewport_height),
+            typesetting: self.settings.typesetting,
         };
         let (mut events, mut soft_breaks) = (0u32, 0u32);
         let ok = loop {
@@ -836,7 +1033,7 @@ impl Paginator {
                 // The words name the chapter that waits for its first line, or the last one.
                 let title = match self.chapter.as_mut() {
                     Some(waiting) => Some(waiting),
-                    None => self.sections.last_mut().map(|section| &mut section.title),
+                    None => self.chapters.sections.last_mut().map(|section| &mut section.title),
                 };
                 if self.naming
                     && let Some(title) = title
@@ -871,9 +1068,9 @@ impl Paginator {
             Event::Chapter(title) => {
                 if self.open.is_some() {
                     match self.block_page {
-                        Some(page) => {
+                        Some(at) => {
                             // A chapter past the cap is not named either.
-                            self.chapter_dropped = !self.add_section(page, title.to_string());
+                            self.chapter_dropped = !self.chapters.add(at, title.to_string());
                             self.naming &= !self.chapter_dropped;
                         }
                         None => (self.chapter, self.chapter_dropped) = (Some(title.to_string()), false),
@@ -886,7 +1083,7 @@ impl Paginator {
                     Some(waiting) => waiting.is_empty(),
                     // The words of a chapter past the cap name no other.
                     None if std::mem::take(&mut self.chapter_dropped) => false,
-                    None => self.sections.last().is_some_and(|section| section.title.is_empty()),
+                    None => self.chapters.sections.last().is_some_and(|section| section.title.is_empty()),
                 }
             }
             Event::TitleEnd => self.naming = false,
@@ -936,8 +1133,11 @@ impl Paginator {
 
     /// A chapter that [`Event::ChapterStart`] started starts on `page`, unless the last one does.
     fn start_waiting_chapter(&mut self, page: u32) {
-        if std::mem::take(&mut self.chapter_start) && self.sections.last().is_none_or(|last| last.page != page) {
-            self.add_section(page, String::new());
+        if std::mem::take(&mut self.chapter_start) && self.chapters.sections.last().is_none_or(|last| last.page != page)
+        {
+            // At what comes next on the page.
+            let index = self.sheet.page.elements.len() as u32;
+            self.chapters.add(BlockPage { page, index }, String::new());
         }
     }
 
@@ -959,15 +1159,6 @@ impl Paginator {
             self.steps.extend([Step::Drain, Step::Spacing]);
         }
         self.steps.push_back(Step::Close);
-    }
-
-    /// Adds a chapter; false if there are [`MAX_SECTIONS`] already.
-    fn add_section(&mut self, page: u32, title: String) -> bool {
-        let room = self.sections.len() < MAX_SECTIONS;
-        if room {
-            self.sections.push(Section { page, title });
-        }
-        room
     }
 
     /// The position of the next word of the run, `offset` bytes into it: never before the word
@@ -1097,6 +1288,7 @@ impl Paginator {
                         x: insets.left as i16,
                         first_page: &mut self.block_page,
                         anchors: self.anchors.as_deref_mut(),
+                        chapters: &mut self.chapters,
                     };
                     let drained = drain(block, &mut self.overflow, whole, &context, placing, should_abort);
                     let (left, waiting) = (!block.is_empty() || !self.overflow.lines.is_empty(), block.len());
@@ -1109,9 +1301,9 @@ impl Paginator {
                     if let Some(open) = self.open.as_mut() {
                         open.insets = insets;
                     }
-                    if let Some(page) = self.block_page
+                    if let Some(at) = self.block_page
                         && let Some(title) = self.chapter.take()
-                        && !self.add_section(page, title)
+                        && !self.chapters.add(at, title)
                     {
                         // A chapter past the cap is not named either.
                         self.naming = false;

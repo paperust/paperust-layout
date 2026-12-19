@@ -1196,3 +1196,88 @@ fn html_blocks_lay_out_alike_in_any_batches() {
         assert_eq!(paginate_html(events.clone(), batch).0, whole, "batches of {batch}");
     }
 }
+
+/// Paragraphs of `lines` lines each (four words of four letters fill a line of the test
+/// layout), the first word of each telling its paragraph and line.
+fn paragraphs(lines: &[usize]) -> Vec<Owned> {
+    let mut events = Vec::new();
+    for (paragraph_index, count) in lines.iter().enumerate() {
+        let words: Vec<String> = (0..count * 4)
+            .map(|word| if word % 4 == 0 { format!("p{paragraph_index}l{}", word / 4) } else { "word".into() })
+            .collect();
+        events.extend(paragraph(&words.join(" ")));
+    }
+    events
+}
+
+/// The first words of the lines of each page.
+fn line_starts(pages: &[Page]) -> Vec<Vec<String>> {
+    pages
+        .iter()
+        .map(|page| page.lines().map(|(line, ..)| String::from_utf8_lossy(&line.words[0].text).into_owned()).collect())
+        .collect()
+}
+
+/// Five lines fill a page of the test layout, a full line of space between paragraphs.
+#[test]
+fn widows_and_orphans_go_to_the_next_page_with_a_line() {
+    let off = LayoutSettings { typesetting: Typesetting { widows_orphans: false, ..Typesetting::CURRENT }, ..config() };
+    // An orphan: the first line of the second paragraph alone at the bottom of the first page.
+    let events = paragraphs(&[3, 3]);
+    assert_eq!(
+        line_starts(&paginate(events.clone(), off.clone(), 0)),
+        [vec!["p0l0", "p0l1", "p0l2", "p1l0"], vec!["p1l1", "p1l2"]]
+    );
+    assert_eq!(
+        line_starts(&paginate(events, config(), 0)),
+        [vec!["p0l0", "p0l1", "p0l2"], vec!["p1l0", "p1l1", "p1l2"]]
+    );
+    // A widow: the last line of a paragraph alone at the top of the next page.
+    let events = paragraphs(&[6]);
+    assert_eq!(
+        line_starts(&paginate(events.clone(), off.clone(), 0)),
+        [vec!["p0l0", "p0l1", "p0l2", "p0l3", "p0l4"], vec!["p0l5"]]
+    );
+    assert_eq!(
+        line_starts(&paginate(events, config(), 0)),
+        [vec!["p0l0", "p0l1", "p0l2", "p0l3"], vec!["p0l4", "p0l5"]]
+    );
+    // Both: a paragraph of two lines that the page break would split goes to the next page whole.
+    let events = paragraphs(&[3, 2]);
+    assert_eq!(line_starts(&paginate(events, config(), 0)), [vec!["p0l0", "p0l1", "p0l2"], vec!["p1l0", "p1l1"]]);
+    // A paragraph longer than a page: its last line takes one along at the last break.
+    let events = paragraphs(&[1, 9]);
+    let pages = paginate(events.clone(), config(), 0);
+    let expected = [vec!["p0l0", "p1l0", "p1l1", "p1l2"], vec!["p1l3", "p1l4", "p1l5", "p1l6"], vec!["p1l7", "p1l8"]];
+    assert_eq!(line_starts(&pages), expected);
+    // In any batches, and every page starts at its first word.
+    for batch in [1, 2, 3] {
+        assert_eq!(paginate(events.clone(), config(), batch), pages, "batches of {batch}");
+    }
+    assert_starts(&events, &pages);
+    // A page of one paragraph keeps its lines: nothing stays behind to go.
+    let short = LayoutSettings { viewport_height: 40, ..config() };
+    assert_eq!(line_starts(&paginate(paragraphs(&[3]), short, 0)), [vec!["p0l0", "p0l1"], vec!["p0l2"]]);
+}
+
+/// A chapter and an anchor go with the line they are on to the next page.
+#[test]
+fn chapters_and_anchors_go_with_their_lines() {
+    let mut events = paragraphs(&[3]);
+    events.push(Owned::BlockStart(Block::PARAGRAPH));
+    events.push(Owned::Anchor("here"));
+    events.extend(runs(&["p1l0 word word word"; 3].join(" "), InlineStyle::REGULAR));
+    events.push(Owned::Chapter("One".into()));
+    events.push(Owned::BlockEnd);
+    for batch in [0, 1, 2] {
+        let mut source = Script::new(events.clone());
+        let mut paginator = paperust_layout::Paginator::new(config()).with_html_blocks();
+        let mut pages = Vec::new();
+        while !paginator.is_finished() {
+            assert!(paginator.paginate(&mut source, &Monospace, &mut |page| pages.push(page), batch, &mut || false));
+        }
+        assert_eq!(line_starts(&pages)[1][0], "p1l0", "the orphan went to the next page");
+        assert_eq!(paginator.sections(), [Section { page: 1, title: "One".into() }]);
+        assert_eq!(paginator.anchor_page(0, "here"), Some(1), "batches of {batch}");
+    }
+}
