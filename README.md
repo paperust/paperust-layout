@@ -39,9 +39,10 @@ own page cache).
 - `Paginator`: the one page filler of the document events of
   [paperust-doc](https://github.com/paperust/paperust-doc). It pulls events from an `EventSource`
   and lays them out: a `ParsedText` per block (alignment from the event or the reader's setting,
-  inline styles to font styles, the language's hyphenation patterns when
+  the first-line indent from the block's `indent` in pixels or else the setting, inline styles to font styles, the language's hyphenation patterns when
   `LayoutSettings::hyphenation` is on, right-to-left from a `Direction` event on), the paragraph
-  spacing after a block with words, line breaks, empty lines, page breaks, chapters (`sections`: a
+  spacing after a block with words, line breaks, empty lines, page breaks (also a block's
+  `break_before`, which starts a page unless the page is empty), chapters (`sections`: a
   `Chapter` event gets the page of its block's first line, a `ChapterStart` the page it starts
   on, named by the words between `TitleStart` and `TitleEnd`), pictures (placed as the C++
   firmware places them in EPUB chapters, their file named by `with_image_names` from the handle
@@ -209,7 +210,8 @@ tests in `src/` cover the shaped measure and line breaking.
 `tests/paginator.rs` lays out scripted event sources with a monospace measure: batch sizes,
 every word placed once and inside the line, styles, alignment, page breaks, blocks left open,
 direction, language, failing and aborting sources, abort polls per soft break, pauses, line breaks, long paragraphs by both
-rules of `LongBlocks`, chapters, the typesetting rules (the indent, widows and orphans,
+rules of `LongBlocks`, chapters, a block's own indent and page break before it, the typesetting
+rules (the indent, widows and orphans,
 headings kept with the next block, chapters and anchors carried with their lines), and the
 positions: every page starts at its first word or
 picture, the starts never go back (also after expanded text, CJK characters and pictures), and
