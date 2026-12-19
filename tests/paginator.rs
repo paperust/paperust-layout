@@ -1411,3 +1411,18 @@ fn a_block_that_breaks_before_starts_a_page_but_never_an_empty_one_nor_a_part() 
         assert_eq!(paginator.anchor_page(0, "third"), Some(1));
     }
 }
+
+#[test]
+fn a_break_after_the_last_block_of_a_part_leaves_no_empty_page() {
+    let breaking = || Owned::BlockStart(Block::PARAGRAPH.with_break_before(true));
+    let mut events = paragraph("first");
+    events.extend([breaking(), Owned::Anchor("tail"), Owned::PageBreak]);
+    events.extend(paragraph("second"));
+    events.extend([breaking(), Owned::BlockEnd]);
+    for batch in [0, 1, 2] {
+        let (pages, parser) = paginate_html(events.clone(), batch);
+        assert_eq!(lines(&pages), ["0: first", "--", "0: second", "--"], "batch {batch}");
+        // An anchor after the break is on the last page of its part.
+        assert_eq!(parser.paginator().anchor_page(0, "tail"), Some(0), "batch {batch}");
+    }
+}
