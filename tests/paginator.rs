@@ -8,8 +8,8 @@ use paperust_doc::{
 };
 use paperust_fonts::Style;
 use paperust_layout::{
-    BlockStyle, ContentParser, LayoutSettings, LineNote, LongBlocks, MAX_NOTES_PER_BATCH, MAX_SECTIONS, Page,
-    PageElement, Paginated, Section, TextMeasure, Typesetting,
+    BlockStyle, ContentParser, LayoutSettings, LongBlocks, MAX_NOTES_PER_BATCH, MAX_SECTIONS, Page, PageElement,
+    PageNote, Paginated, Section, TextMeasure, Typesetting,
 };
 
 /// Every character 8 pixels wide, lines 20 pixels apart.
@@ -1717,10 +1717,9 @@ fn paragraph_events(text: &str) -> Vec<Owned> {
 fn notes_of(pages: &[Page]) -> Vec<(String, usize, NoteId)> {
     let mut out = Vec::new();
     for (index, page) in pages.iter().enumerate() {
-        for (line, ..) in page.lines() {
-            for LineNote { word, note } in &line.notes {
-                out.push((String::from_utf8_lossy(&line.words[usize::from(*word)].text).into_owned(), index, *note));
-            }
+        for &PageNote { line, word, note } in &page.notes {
+            let PageElement::Line { line, .. } = &page.elements[usize::from(line)] else { panic!("a note off a line") };
+            out.push((String::from_utf8_lossy(&line.words[usize::from(word)].text).into_owned(), index, note));
         }
     }
     out
@@ -1728,13 +1727,7 @@ fn notes_of(pages: &[Page]) -> Vec<(String, usize, NoteId)> {
 
 /// The pages without their notes.
 fn without_notes(mut pages: Vec<Page>) -> Vec<Page> {
-    for page in &mut pages {
-        for element in &mut page.elements {
-            if let PageElement::Line { line, .. } = element {
-                line.notes.clear();
-            }
-        }
-    }
+    pages.iter_mut().for_each(|page| page.notes.clear());
     pages
 }
 

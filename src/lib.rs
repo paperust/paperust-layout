@@ -16,6 +16,6 @@ mod parsed_text;
 pub use config::{HEADING_SIZES, LAYOUT_VERSION, LayoutSettings, Typesetting, heading_size, line_height_scale};
 pub use content::{ContentParser, MAX_SECTION_TITLE_BYTES, MAX_SECTIONS, Section};
 pub use measure::{FontMeasure, MAX_SIZES, SMALL_CAPS_PERCENT, TextMeasure};
-pub use page::{BlockStyle, LineNote, LineWord, Page, PageElement, TextLine};
+pub use page::{BlockStyle, LineWord, Page, PageElement, PageNote, TextLine};
 pub use paginator::{LongBlocks, MAX_NOTES_PER_BATCH, Paginated, Paginator};
 pub use parsed_text::{Face, LayoutContext, LineInfo, MAX_WORDS_PER_BLOCK, ParsedText};
