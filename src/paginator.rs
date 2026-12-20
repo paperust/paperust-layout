@@ -408,7 +408,8 @@ impl Batch<'_> {
         let (index, y) = (sheet.page.elements.len(), sheet.y);
         sheet.push(PageElement::Line { line, x, y: y as i16 }, *info.words.start());
         if let Ok(line) = u16::try_from(index) {
-            sheet.page.notes.extend(info.notes.iter().map(|&(word, note)| PageNote { line, word, note }));
+            let notes = info.notes.iter().flat_map(|notes| notes.0.iter());
+            sheet.page.notes.extend(notes.map(|&(word, note)| PageNote { line, word, note }));
         }
         sheet.note_line(index, info, y, heading);
         sheet.y += height;
