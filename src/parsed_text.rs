@@ -10,7 +10,7 @@ use paperust_text::bidi::{self, Context, Dir};
 use paperust_text::{Codepoints, Scripts, linebreak};
 
 use crate::config::Typesetting;
-use crate::measure::{TextMeasure, indent_text};
+use crate::measure::{SMALL_CAPS_PERCENT, TextMeasure, indent_text, sized, small_caps_runs};
 use crate::page::{BlockStyle, LineWord, TextLine};
 
 /// Upper bound on the words laid out in one pass. A longer block is laid out in windows of this
@@ -127,6 +127,25 @@ fn bidi_pieces(text: &[u8], level: u8, context: &Context) -> Vec<(usize, usize, 
     pieces
 }
 
+/// How a word is drawn: its style, its size and whether in small capitals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Face {
+    pub style: Style,
+    /// The size step ([`TextMeasure::size_step`]): 0 the size of the body text. A step past
+    /// those a word keeps (-8 to 7) is the nearest of them.
+    pub size: i8,
+    /// Lowercase letters are drawn as capitals of the next smaller size
+    /// ([`crate::measure::SMALL_CAPS_PERCENT`]), as runs of their own.
+    pub small_caps: bool,
+}
+
+impl Face {
+    /// A face of `style` at the size of the body text.
+    pub const fn new(style: Style) -> Self {
+        Self { style, size: 0, small_caps: false }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Word {
     text: Vec<u8>,
@@ -136,7 +155,8 @@ struct Word {
     /// a line end, or because it is wider than the line, keep the position of the word.
     spine: u16,
     byte: u32,
-    /// [`HYPHEN_AFTER`] and [`GLUED`], in one byte so that a word takes no more room.
+    /// [`HYPHEN_AFTER`], [`GLUED`], [`SMALL_CAPS`] and the size step in the high four bits, in
+    /// one byte so that a word takes no more room.
     flags: u8,
 }
 
@@ -146,10 +166,20 @@ const HYPHEN_AFTER: u8 = 1;
 /// A piece of a word split at a break opportunity inside it ([`Typesetting::cjk_breaks`]): no
 /// space before it, but a line may start with it.
 const GLUED: u8 = 2;
+/// The word is in small capitals ([`Face::small_caps`]).
+const SMALL_CAPS: u8 = 4;
+/// The size step of the word, a signed number in the high four bits of its flags.
+const SIZE_SHIFT: u8 = 4;
 
 impl Word {
-    fn new(text: Vec<u8>, style: Style, pos: SourcePos) -> Self {
-        Self { text, style, spine: pos.spine, byte: pos.byte, flags: 0 }
+    fn new(text: Vec<u8>, face: Face, pos: SourcePos) -> Self {
+        let size = (face.size.clamp(-8, 7) as u8) << SIZE_SHIFT;
+        let flags = size | if face.small_caps { SMALL_CAPS } else { 0 };
+        Self { text, style: face.style, spine: pos.spine, byte: pos.byte, flags }
+    }
+
+    fn face(&self) -> Face {
+        Face { style: self.style, size: (self.flags as i8) >> SIZE_SHIFT, small_caps: self.flags & SMALL_CAPS != 0 }
     }
 
     fn hyphen_after(&self) -> bool {
@@ -168,9 +198,9 @@ impl Word {
         SourcePos::new(self.spine, self.byte)
     }
 
-    /// A piece of this word, at its position.
+    /// A piece of this word, at its position, in its face.
     fn piece(&self, text: Vec<u8>) -> Self {
-        Self::new(text, self.style, self.pos())
+        Self::new(text, self.face(), self.pos())
     }
 
     /// The text as it is drawn: with its hyphen, if it has one.
@@ -264,6 +294,8 @@ pub struct ParsedText {
     lines_out: bool,
     /// The words are the last of the block: false in a window of a longer block but the last.
     final_window: bool,
+    /// The size step of the block ([`Face::size`]): its spaces and its indent are of that size.
+    size: i8,
 }
 
 impl ParsedText {
@@ -283,7 +315,20 @@ impl ParsedText {
             typesetting: Typesetting::CURRENT,
             lines_out: false,
             final_window: true,
+            size: 0,
         }
+    }
+
+    /// Sets the spaces and the indent at the size step `size` ([`Face::size`]); the words have
+    /// their own sizes.
+    pub fn with_size(mut self, size: i8) -> Self {
+        self.size = size;
+        self
+    }
+
+    /// The size of [`Self::with_size`].
+    pub fn set_size(&mut self, size: i8) {
+        self.size = size;
     }
 
     /// Lays out by these rules ([`Typesetting::CURRENT`] unless set).
@@ -336,14 +381,19 @@ impl ParsedText {
     /// because a line may break between them, each at its own offset from `pos` (saturating).
     /// Returns the position of the last of them, `pos` for a word without them.
     pub fn add_word(&mut self, word: Vec<u8>, style: Style, pos: SourcePos) -> SourcePos {
+        self.add_word_in(word, Face::new(style), pos)
+    }
+
+    /// [`Self::add_word`] in a face of any size, in small capitals or not.
+    pub fn add_word_in(&mut self, word: Vec<u8>, face: Face, pos: SourcePos) -> SourcePos {
         if word.is_empty() {
             return pos;
         }
         if self.typesetting.cjk_breaks {
-            return self.add_word_with_breaks(word, style, pos);
+            return self.add_word_with_breaks(word, face, pos);
         }
         if !Codepoints::new(&word).any(is_cjk) {
-            self.words.push_back(Word::new(word, style, pos));
+            self.words.push_back(Word::new(word, face, pos));
             return pos;
         }
 
@@ -359,11 +409,11 @@ impl ParsedText {
             let Some(cp) = codepoints.next() else { break };
             if is_cjk(cp) {
                 if !run.is_empty() {
-                    self.words.push_back(Word::new(std::mem::take(&mut run), style, at(run_start)));
+                    self.words.push_back(Word::new(std::mem::take(&mut run), face, at(run_start)));
                 }
                 let mut single = Vec::with_capacity(4);
                 push_codepoint(&mut single, cp);
-                self.words.push_back(Word::new(single, style, at(offset)));
+                self.words.push_back(Word::new(single, face, at(offset)));
             } else {
                 if run.is_empty() {
                     run_start = offset;
@@ -372,7 +422,7 @@ impl ParsedText {
             }
         }
         if !run.is_empty() {
-            self.words.push_back(Word::new(run, style, at(run_start)));
+            self.words.push_back(Word::new(run, face, at(run_start)));
         }
         self.words.back().map_or(pos, Word::pos)
     }
@@ -380,9 +430,9 @@ impl ParsedText {
     /// [`Self::add_word`] by [`Typesetting::cjk_breaks`]: a word with ideographic characters
     /// is split at its break opportunities (`paperust_text::linebreak`), each piece at its own
     /// offset and glued to the piece before it.
-    fn add_word_with_breaks(&mut self, word: Vec<u8>, style: Style, pos: SourcePos) -> SourcePos {
+    fn add_word_with_breaks(&mut self, word: Vec<u8>, face: Face, pos: SourcePos) -> SourcePos {
         if !Codepoints::new(&word).any(linebreak::is_ideographic) {
-            self.words.push_back(Word::new(word, style, pos));
+            self.words.push_back(Word::new(word, face, pos));
             return pos;
         }
         let at = |offset: usize| {
@@ -397,14 +447,14 @@ impl ParsedText {
             if let Some(before) = previous
                 && linebreak::break_between(before, cp)
             {
-                let mut piece = Word::new(word[start..offset].to_vec(), style, at(start));
+                let mut piece = Word::new(word[start..offset].to_vec(), face, at(start));
                 piece.flags |= if start > 0 { GLUED } else { 0 };
                 self.words.push_back(piece);
                 start = offset;
             }
             previous = Some(cp);
         }
-        let mut piece = Word::new(word[start..].to_vec(), style, at(start));
+        let mut piece = Word::new(word[start..].to_vec(), face, at(start));
         piece.flags |= if start > 0 { GLUED } else { 0 };
         self.words.push_back(piece);
         at(start)
@@ -460,7 +510,7 @@ impl ParsedText {
     fn word_width(
         measure: &dyn TextMeasure,
         text: &[u8],
-        style: Style,
+        style: Face,
         hyphen: bool,
         bidi: Option<(u8, &Context)>,
     ) -> i32 {
@@ -468,9 +518,9 @@ impl ParsedText {
             if hyphen {
                 let mut shown = text.to_vec();
                 shown.push(b'-');
-                return measure.text_width(&shown, style);
+                return run_width(measure, &shown, style, None);
             }
-            return measure.text_width(text, style);
+            return run_width(measure, text, style, None);
         };
         let pieces = bidi_pieces(text, level, context);
         pieces
@@ -481,9 +531,9 @@ impl ParsedText {
                 if hyphen && index + 1 == pieces.len() {
                     let mut shown = text[start..end].to_vec();
                     shown.push(b'-');
-                    measure.run_width(&shown, style, dir)
+                    run_width(measure, &shown, style, Some(dir))
                 } else {
-                    measure.run_width(&text[start..end], style, dir)
+                    run_width(measure, &text[start..end], style, Some(dir))
                 }
             })
             .sum()
@@ -533,7 +583,7 @@ impl ParsedText {
         }
 
         let page_width = i32::from(context.viewport_width);
-        let space_width = context.measure.space_width();
+        let space_width = sized(context.measure, self.size).space_width();
 
         self.rejoin_interrupted_words();
 
@@ -570,7 +620,7 @@ impl ParsedText {
             let lines = Lines { breaks: &breaks, widths: &widths, page_width, space_width };
             match &contexts {
                 Some(contexts) => self.extract_bidi_line(index, &lines, context.measure, level, contexts, process_line),
-                None => self.extract_line(index, &lines, process_line),
+                None => self.extract_line(index, &lines, context.measure, process_line),
             }
             if self.typesetting.bidi {
                 self.level = Some(level);
@@ -604,6 +654,7 @@ impl ParsedText {
             window.indent = self.indent;
             window.lines_out = self.lines_out;
             window.ltr = self.ltr;
+            window.size = self.size;
             window.level = self.level.or_else(|| self.typesetting.bidi.then(|| self.paragraph_level()));
             window.words = std::mem::replace(&mut self.words, rest);
 
@@ -651,6 +702,7 @@ impl ParsedText {
         let Some(first) = self.words.front_mut() else { return };
         self.indent_applied = true;
         if self.typesetting.indent_box {
+            let measure = sized(measure, self.size);
             let width = own.map_or_else(|| measure.indent_width(self.indent_level), i32::from);
             self.indent = width.max(0);
         } else {
@@ -669,7 +721,7 @@ impl ParsedText {
             .map(|(index, word)| {
                 word.text = strip_soft_hyphens(&word.text);
                 let bidi = contexts.and_then(|contexts| contexts.get(index)).map(|context| (level, context));
-                Self::word_width(context.measure, &word.text, word.style, false, bidi) as u16
+                Self::word_width(context.measure, &word.text, word.face(), false, bidi) as u16
             })
             .collect()
     }
@@ -740,7 +792,7 @@ impl ParsedText {
         }
         let (word, style) = {
             let word = &self.words[index];
-            (word.text.clone(), word.style)
+            (word.text.clone(), word.face())
         };
         let whole = contexts.as_ref().and_then(|contexts| contexts.get(index)).copied();
         let bidi = whole.as_ref().map(|context| (level, context));
@@ -846,7 +898,13 @@ impl ParsedText {
     }
 
     /// Positions the words of one line, removes them from the block and emits the line.
-    fn extract_line(&mut self, break_index: usize, lines: &Lines, process_line: &mut dyn FnMut(TextLine, LineInfo)) {
+    fn extract_line(
+        &mut self,
+        break_index: usize,
+        lines: &Lines,
+        measure: &dyn TextMeasure,
+        process_line: &mut dyn FnMut(TextLine, LineInfo),
+    ) {
         let Some(line) = self.line_span(break_index, lines) else { return };
         let (page_width, word_count, indent) = (lines.page_width, line.count, line.indent);
         let line_widths = &lines.widths[line.start..line.start + word_count];
@@ -865,8 +923,8 @@ impl ParsedText {
             }
             for (index, word) in words_of_line.into_iter().enumerate() {
                 x = (x - i32::from(line_widths[index])).max(0);
-                let style = word.style;
-                words.push(LineWord { text: word.into_shown(), x: x as u16, style, rtl: false });
+                let face = word.face();
+                push_shown(&mut words, measure, word.into_shown(), x, face, false, page_width);
                 x -= gap_after(index);
             }
         } else {
@@ -877,8 +935,8 @@ impl ParsedText {
                     BlockStyle::Justified | BlockStyle::Left => 0,
                 };
             for (index, word) in words_of_line.into_iter().enumerate() {
-                let style = word.style;
-                words.push(LineWord { text: word.into_shown(), x: x.min(page_width) as u16, style, rtl: false });
+                let face = word.face();
+                push_shown(&mut words, measure, word.into_shown(), x, face, false, page_width);
                 x += i32::from(line_widths[index]) + gap_after(index);
             }
         }
@@ -913,9 +971,9 @@ impl ParsedText {
                 let width = if piece == last && word.hyphen_after() {
                     let mut shown = word.text[start..end].to_vec();
                     shown.push(b'-');
-                    measure.run_width(&shown, word.style, dir)
+                    run_width(measure, &shown, word.face(), Some(dir))
                 } else {
-                    measure.run_width(&word.text[start..end], word.style, dir)
+                    run_width(measure, &word.text[start..end], word.face(), Some(dir))
                 };
                 word_widths[index] += width;
                 pieces.push((index, start, end, piece_level, width));
@@ -990,7 +1048,7 @@ impl ParsedText {
                 text.push(b'-');
             }
             let x = placed[at].1.clamp(0, page_width);
-            words.push(LineWord { text, x: x as u16, style: word.style, rtl: piece_level % 2 == 1 });
+            push_shown(&mut words, measure, text, x, word.face(), piece_level % 2 == 1, page_width);
         }
         process_line(TextLine { words, style }, info);
     }
@@ -1011,9 +1069,8 @@ impl ParsedText {
         let rtl_block = level == 1 || self.words.iter().any(|word| Codepoints::new(&word.text).any(bidi::is_rtl));
         let around = Context { start: false, ..Context::paragraph(level) };
         let bidi = (self.typesetting.bidi && rtl_block).then_some((level, &around));
-        let fits = |text: &[u8], style: Style, width: i32| {
-            Self::word_width(context.measure, text, style, false, bidi) <= width
-        };
+        let fits =
+            |text: &[u8], style: Face, width: i32| Self::word_width(context.measure, text, style, false, bidi) <= width;
         // The first piece of the first word goes on the first line, after the indent box.
         let first_width = page_width - self.indent;
         let width_of = |index: usize, pieces: usize| if index == 0 && pieces == 0 { first_width } else { page_width };
@@ -1027,7 +1084,7 @@ impl ParsedText {
 
             let (word, style) = {
                 let word = &self.words[index];
-                (word.text.clone(), word.style)
+                (word.text.clone(), word.face())
             };
             if fits(&strip_soft_hyphens(&word), style, width_of(index, 0)) {
                 index += 1;
@@ -1122,6 +1179,52 @@ impl ParsedText {
         }
         true
     }
+}
+
+/// The width of a word or a piece of one in its face: at its size, in small capitals by runs
+/// of their sizes. `dir`: measured as a run of that direction ([`TextMeasure::run_width`]), or
+/// as a word ([`TextMeasure::text_width`]).
+fn run_width(measure: &dyn TextMeasure, text: &[u8], face: Face, dir: Option<Dir>) -> i32 {
+    let at_size = sized(measure, face.size);
+    let width = |measure: &dyn TextMeasure, text: &[u8]| match dir {
+        Some(dir) => measure.run_width(text, face.style, dir),
+        None => measure.text_width(text, face.style),
+    };
+    if !face.small_caps || dir == Some(Dir::Rtl) {
+        return width(at_size, text);
+    }
+    let smaller = sized(measure, measure.size_step(face.size, SMALL_CAPS_PERCENT));
+    let mut total = 0;
+    small_caps_runs(text, |run, lower| total += width(if lower { smaller } else { at_size }, run));
+    total
+}
+
+/// Puts a word, or a piece of one, on a line at `x` (at most `page_width`) as it is drawn: in
+/// its face, and in small capitals as a run of capitals and lowercase letters made capitals
+/// after another, each at its size (a piece drawn right to left as it is).
+fn push_shown(
+    words: &mut Vec<LineWord>,
+    measure: &dyn TextMeasure,
+    text: Vec<u8>,
+    x: i32,
+    face: Face,
+    rtl: bool,
+    page_width: i32,
+) {
+    let style = face.style;
+    if !face.small_caps || rtl {
+        let x = x.clamp(0, page_width) as u16;
+        words.push(LineWord { text, x, style, rtl, size: face.size });
+        return;
+    }
+    let smaller = measure.size_step(face.size, SMALL_CAPS_PERCENT);
+    let mut x = x;
+    small_caps_runs(&text, |run, lower| {
+        let size = if lower { smaller } else { face.size };
+        let left = x.clamp(0, page_width) as u16;
+        words.push(LineWord { text: run.to_vec(), x: left, style, rtl: false, size });
+        x += sized(measure, size).text_width(run, style);
+    });
 }
 
 #[cfg(test)]

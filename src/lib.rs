@@ -13,9 +13,9 @@ mod page;
 mod paginator;
 mod parsed_text;
 
-pub use config::{LAYOUT_VERSION, LayoutSettings, Typesetting};
+pub use config::{HEADING_SIZES, LAYOUT_VERSION, LayoutSettings, Typesetting, heading_size, line_height_scale};
 pub use content::{ContentParser, MAX_SECTION_TITLE_BYTES, MAX_SECTIONS, Section};
-pub use measure::{FontMeasure, TextMeasure};
+pub use measure::{FontMeasure, MAX_SIZES, SMALL_CAPS_PERCENT, TextMeasure};
 pub use page::{BlockStyle, LineWord, Page, PageElement, TextLine};
 pub use paginator::{LongBlocks, Paginated, Paginator};
-pub use parsed_text::{LayoutContext, LineInfo, MAX_WORDS_PER_BLOCK, ParsedText};
+pub use parsed_text::{Face, LayoutContext, LineInfo, MAX_WORDS_PER_BLOCK, ParsedText};

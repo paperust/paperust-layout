@@ -1432,3 +1432,198 @@ fn a_break_after_the_last_block_of_a_part_leaves_no_empty_page() {
         assert_eq!(parser.paginator().anchor_page(0, "tail"), Some(0), "batch {batch}");
     }
 }
+
+/// A monospace font of four sizes, the body text in the second: characters 7, 8, 9 and 10
+/// pixels wide, lines 17, 20, 23 and 26 pixels apart (steps of about 15 %, as the built-in
+/// reader font).
+struct Sized {
+    faces: [Mono; 4],
+}
+
+struct Mono {
+    width: i32,
+    height: i32,
+}
+
+const BODY: usize = 1;
+
+impl Sized {
+    fn new() -> Self {
+        Self { faces: [7, 8, 9, 10].map(|width| Mono { width, height: 20 + 3 * (width - 8) }) }
+    }
+}
+
+impl TextMeasure for Mono {
+    fn text_width(&self, text: &[u8], _style: Style) -> i32 {
+        self.width * String::from_utf8_lossy(text).chars().count() as i32
+    }
+
+    fn space_width(&self) -> i32 {
+        self.width
+    }
+
+    fn line_height(&self) -> i32 {
+        self.height
+    }
+
+    fn indent_width(&self, level: u8) -> i32 {
+        self.width * i32::from(level.div_ceil(2))
+    }
+}
+
+impl TextMeasure for Sized {
+    fn text_width(&self, text: &[u8], style: Style) -> i32 {
+        self.faces[BODY].text_width(text, style)
+    }
+
+    fn space_width(&self) -> i32 {
+        self.faces[BODY].space_width()
+    }
+
+    fn line_height(&self) -> i32 {
+        self.faces[BODY].line_height()
+    }
+
+    fn indent_width(&self, level: u8) -> i32 {
+        self.faces[BODY].indent_width(level)
+    }
+
+    fn size_step(&self, from: i8, percent: u16) -> i8 {
+        let from = (BODY as i32 + i32::from(from)).clamp(0, 3) as usize;
+        let target = f64::from(self.faces[from].height) * f64::from(percent) / 100.0;
+        let distance = |face: &Mono| (f64::from(face.height) / target).ln().abs();
+        let nearest =
+            (0..4).fold(
+                from,
+                |best, index| {
+                    if distance(&self.faces[index]) < distance(&self.faces[best]) { index } else { best }
+                },
+            );
+        nearest as i8 - BODY as i8
+    }
+
+    fn at_step(&self, step: i8) -> Option<&dyn TextMeasure> {
+        let index = usize::try_from(BODY as i32 + i32::from(step)).ok()?;
+        (step != 0).then(|| self.faces.get(index).map(|face| face as &dyn TextMeasure)).flatten()
+    }
+}
+
+fn paginate_sized(events: Vec<Owned>, config: LayoutSettings, batch: u32) -> Vec<Page> {
+    let mut parser = Paginated::new(Script::new(events), config);
+    let mut pages = Vec::new();
+    while parser.has_more_content() {
+        assert!(parser.parse_pages(&Sized::new(), &mut |page| pages.push(page), batch, &mut || false));
+    }
+    pages
+}
+
+/// The words of the pages with their sizes, line by line: `y: word/size word/size`.
+fn sized_lines(pages: &[Page]) -> Vec<String> {
+    let mut out = Vec::new();
+    for page in pages {
+        for (line, _, y) in page.lines() {
+            let words: Vec<_> = line
+                .words
+                .iter()
+                .map(|word| format!("{}/{}@{}", String::from_utf8_lossy(&word.text), word.size, word.x))
+                .collect();
+            out.push(format!("{y}: {}", words.join(" ")));
+        }
+        out.push("--".into());
+    }
+    out
+}
+
+fn heading_of(level: u8, text: &str) -> Vec<Owned> {
+    vec![
+        Owned::BlockStart(Block::new(Role::Heading(level), Align::Left)),
+        Owned::Run(text.into(), InlineStyle::BOLD),
+        Owned::BlockEnd,
+    ]
+}
+
+const SIZED: Typesetting = Typesetting { heading_sizes: true, ..Typesetting::CURRENT };
+
+/// With heading sizes, a heading of level 1 is two sizes up and one of level 2 one size up,
+/// each line as tall as its size, the spaces of their size; the others and the body text keep
+/// the body size. Without, and with a font of one size, every line is of the body size.
+#[test]
+fn headings_take_the_sizes_of_their_levels() {
+    let mut events = heading_of(1, "Big title");
+    events.extend(heading_of(2, "Part"));
+    events.extend(heading_of(3, "Section"));
+    events.extend(paragraph("text"));
+    let settings = LayoutSettings { spacing_level: 0, viewport_width: 300, ..config() };
+    let sized = LayoutSettings { typesetting: SIZED, ..settings.clone() };
+    for batch in [0, 1, 2] {
+        assert_eq!(
+            sized_lines(&paginate_sized(events.clone(), sized.clone(), batch)),
+            ["0: Big/2@0 title/2@40", "26: Part/1@0", "49: Section/0@0", "69: text/0@0", "--"],
+            "batch {batch}"
+        );
+    }
+    assert_eq!(
+        sized_lines(&paginate_sized(events.clone(), settings, 0)),
+        ["0: Big/0@0 title/0@32", "20: Part/0@0", "40: Section/0@0", "60: text/0@0", "--"]
+    );
+    // One size: the pages are those without heading sizes.
+    let monospace = LayoutSettings { typesetting: SIZED, ..config() };
+    assert_eq!(paginate(events.clone(), monospace, 0), paginate(events, config(), 0));
+}
+
+/// A block's own size and line height, and a run's size in its block, take the nearest sizes;
+/// a line is as tall as its largest word, and as the block's size at least.
+#[test]
+fn blocks_and_runs_take_the_sizes_the_source_gives() {
+    let settings = LayoutSettings { spacing_level: 0, viewport_width: 300, viewport_height: 200, ..config() };
+    let small = Block::PARAGRAPH.with_size(Some(87));
+    let spaced = Block::PARAGRAPH.with_line_height(Some(180));
+    let events = vec![
+        Owned::BlockStart(small),
+        Owned::Run("small".into(), InlineStyle::REGULAR),
+        Owned::BlockEnd,
+        Owned::BlockStart(Block::PARAGRAPH),
+        Owned::Run("body".into(), InlineStyle::REGULAR),
+        Owned::Run("large".into(), InlineStyle { size: 120, ..InlineStyle::REGULAR }),
+        Owned::BlockEnd,
+        Owned::BlockStart(small),
+        Owned::Run("tiny".into(), InlineStyle { size: 80, ..InlineStyle::REGULAR }),
+        Owned::BlockEnd,
+        Owned::BlockStart(spaced),
+        Owned::Run("one two three four five six seven eight nine ten eleven twelve".into(), InlineStyle::REGULAR),
+        Owned::BlockEnd,
+    ];
+    let pages = paginate_sized(events, settings, 0);
+    assert_eq!(
+        sized_lines(&pages),
+        [
+            "0: small/-1@0",
+            "17: body/0@0 large/1@40",
+            // A word smaller than the block keeps the line at the block's height.
+            "40: tiny/-1@0",
+            // 180 % of the size is 150 % of the line height: 30 pixels.
+            "57: one/0@0 two/0@38 three/0@76 four/0@130 five/0@176 six/0@222 seven/0@260",
+            "87: eight/0@0 nine/0@48 ten/0@88 eleven/0@120 twelve/0@176",
+            "--"
+        ]
+    );
+}
+
+/// Small capitals: capitals at the size of the word, lowercase letters as capitals one size
+/// smaller, each run a word of the line after the other; the gaps between words stay.
+#[test]
+fn small_capitals_are_runs_of_two_sizes() {
+    let settings = LayoutSettings { spacing_level: 0, viewport_width: 300, ..config() };
+    let caps = InlineStyle { small_caps: true, ..InlineStyle::REGULAR };
+    let events = vec![
+        Owned::BlockStart(Block::PARAGRAPH),
+        Owned::Run("Hello World".into(), caps),
+        Owned::Run("end".into(), InlineStyle::REGULAR),
+        Owned::BlockEnd,
+    ];
+    for batch in [0, 1] {
+        let pages = paginate_sized(events.clone(), settings.clone(), batch);
+        // "H" 8 px, "ELLO" 4 * 7 px, a space of 8, "W" 8, "ORLD" 28, a space, "end".
+        assert_eq!(sized_lines(&pages), ["0: H/0@0 ELLO/-1@8 W/0@44 ORLD/-1@52 end/0@88", "--"], "batch {batch}");
+    }
+}

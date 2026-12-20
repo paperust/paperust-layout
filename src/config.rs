@@ -88,7 +88,36 @@ pub struct Typesetting {
     /// space between them (a justified line stretches them like spaces). Off, as in versions
     /// 2 and 3: every CJK character is a word of its own, with a space before it.
     pub cjk_breaks: bool,
+    /// Headings at larger sizes of the font ([`HEADING_SIZES`]): a heading block
+    /// (`Role::Heading`) without a size of its own ([`paperust_doc::Block::size`]) is drawn at
+    /// the size of the font nearest to that of its level, its lines as tall as that size's.
+    /// Off, at the size of the body text, as in version 4. A font of one size draws every
+    /// heading at that size either way.
+    pub heading_sizes: bool,
 }
+
+/// The size of a heading of each level from 1 to 6 in percent of the body text, with
+/// [`Typesetting::heading_sizes`]: two and one steps up the four sizes of the built-in reader
+/// font (25, 29, 33 and 38 px apart by about 15 %) for the first two levels, the body size for
+/// the others, which stand out by their bold face. A size past the largest of the font is the
+/// largest.
+pub const HEADING_SIZES: [u16; 6] = [132, 115, 100, 100, 100, 100];
+
+/// The size of a heading of `level` ([`HEADING_SIZES`]); levels past 6 are those of 6.
+pub fn heading_size(level: u8) -> u16 {
+    HEADING_SIZES[usize::from(level.clamp(1, 6)) - 1]
+}
+
+/// The line height of an `line_height` ([`paperust_doc::Block::line_height`], in percent of
+/// the font size, as CSS gives it) in percent of the line height of the font: the font's own
+/// line height is taken for CSS `normal`, 1.2 times the size, and a line is never set closer
+/// than that nor more than twice as far apart.
+pub fn line_height_scale(line_height: u16) -> u16 {
+    (u32::from(line_height) * 100 / NORMAL_LINE_HEIGHT).clamp(100, 200) as u16
+}
+
+/// CSS `line-height: normal`, in percent of the font size: about what the fonts give.
+const NORMAL_LINE_HEIGHT: u32 = 120;
 
 impl Typesetting {
     /// Every rule on: the pages of the current version.
@@ -106,6 +135,7 @@ impl Typesetting {
         advance_widths: true,
         bidi: true,
         cjk_breaks: true,
+        heading_sizes: false,
     };
 
     /// The rules of version 3, without those of version 4: the pages of version 3, kept for the
@@ -132,6 +162,7 @@ impl Typesetting {
             advance_widths,
             bidi,
             cjk_breaks,
+            heading_sizes,
         } = *self;
         u32::from(hyphen_flag)
             | u32::from(spread_leftover) << 1
@@ -143,6 +174,7 @@ impl Typesetting {
             | u32::from(advance_widths) << 7
             | u32::from(bidi) << 8
             | u32::from(cjk_breaks) << 9
+            | u32::from(heading_sizes) << 10
     }
 
     /// How the glyphs of a word are spaced when it is measured and drawn.
