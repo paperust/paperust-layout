@@ -90,7 +90,7 @@ own page cache).
   (`Section`: the first page and title of a chapter).
 - `LayoutSettings`: the reader's settings the paginator lays out by (line compression, indent,
   paragraph spacing, alignment, hyphenation, viewport, typesetting); the font is the measure of
-  each batch. `LAYOUT_VERSION` (4) changes whenever the crate lays the same words out
+  each batch. `LAYOUT_VERSION` (5) changes whenever the crate lays the same words out
   differently or gives the pages other starts, so that a page cache keyed on it (the reader's
   `RenderConfig::cache_key` in paperust-app) does not reuse pages of an older layout.
   `Typesetting` has a switch per rule of version 3 (`hyphen_flag`, `spread_leftover`,
@@ -101,11 +101,12 @@ own page cache).
   resolved into levels by UAX #9 of paperust-text with the words around them, a word of two
   directions drawn in pieces of one (`LineWord::rtl`), each line reordered) and `cjk_breaks`
   (CJK words broken at the opportunities of UAX #14 with kinsoku, their pieces glued, the gap
-  between two pieces at the lower of their levels), and `heading_sizes` (headings at the sizes
-  of their levels);
+  between two pieces at the lower of their levels), and of version 5 `heading_sizes` (headings
+  at the sizes of their levels; version 5 also lays out the sizes, line heights and small
+  capitals that the source gives, which its parser can turn off);
   `Typesetting::shaper` gives the measure and the renderer the same `TextShaper`. `CURRENT`
-  (`VERSION_4`) turns every rule on, `VERSION_3` gives the pages of version 3, and a test can
-  turn one rule off.
+  (`VERSION_5`) turns every rule on, `VERSION_4` and `VERSION_3` give the pages of those
+  versions, and a test can turn one rule off.
 
 ## Limits and security
 

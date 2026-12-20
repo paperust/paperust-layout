@@ -1542,8 +1542,6 @@ fn heading_of(level: u8, text: &str) -> Vec<Owned> {
     ]
 }
 
-const SIZED: Typesetting = Typesetting { heading_sizes: true, ..Typesetting::CURRENT };
-
 /// With heading sizes, a heading of level 1 is two sizes up and one of level 2 one size up,
 /// each line as tall as its size, the spaces of their size; the others and the body text keep
 /// the body size. Without, and with a font of one size, every line is of the body size.
@@ -1553,8 +1551,8 @@ fn headings_take_the_sizes_of_their_levels() {
     events.extend(heading_of(2, "Part"));
     events.extend(heading_of(3, "Section"));
     events.extend(paragraph("text"));
-    let settings = LayoutSettings { spacing_level: 0, viewport_width: 300, ..config() };
-    let sized = LayoutSettings { typesetting: SIZED, ..settings.clone() };
+    let sized = LayoutSettings { spacing_level: 0, viewport_width: 300, ..config() };
+    let settings = LayoutSettings { typesetting: Typesetting::VERSION_4, ..sized.clone() };
     for batch in [0, 1, 2] {
         assert_eq!(
             sized_lines(&paginate_sized(events.clone(), sized.clone(), batch)),
@@ -1567,7 +1565,7 @@ fn headings_take_the_sizes_of_their_levels() {
         ["0: Big/0@0 title/0@32", "20: Part/0@0", "40: Section/0@0", "60: text/0@0", "--"]
     );
     // One size: the pages are those without heading sizes.
-    let monospace = LayoutSettings { typesetting: SIZED, ..config() };
+    let monospace = LayoutSettings { typesetting: Typesetting::CURRENT, ..config() };
     assert_eq!(paginate(events.clone(), monospace, 0), paginate(events, config(), 0));
 }
 
