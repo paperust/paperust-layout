@@ -134,7 +134,8 @@ own page cache).
   and at most 32 anchors waiting for their page. A word in the block keeps its position in 6
   bytes of padding it had anyway: the block takes no more memory. A reference to a note is a
   bit of the word and 24 bytes in its block until its line is laid out, and 16 on its page (a
-  page without references, and every line, pay nothing more);
+  page without references pays nothing more); a line waiting for its page (`LineInfo`) holds its
+  references behind one pointer, 8 bytes more than before notes;
   with `with_note_index`, at most `MAX_NOTES_PER_BATCH` notes wait for the caller.
 - `MAX_SECTIONS` (1000) chapters are kept per book and `MAX_SECTION_TITLE_BYTES` (120) bytes per
   title; `Section::push_title_word` and the sources enforce the second, the `Paginator` and the

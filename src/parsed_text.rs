@@ -280,9 +280,15 @@ pub struct LineInfo {
     /// The last line of the block, as far as it has words.
     pub last: bool,
     /// The words of the line that refer to notes: the index of each in [`TextLine::words`], and
-    /// its note. Empty, so free, on most lines; the paginator moves them to the page.
-    pub notes: Vec<(u16, NoteId)>,
+    /// its note; the paginator moves them to the page. `None` on most lines.
+    pub notes: Option<Box<LineNotes>>,
 }
+
+/// The references to notes of a line ([`LineInfo::notes`]), boxed: one pointer in the line, so
+/// that a line waiting for its page (the lines of a long block past the page limit) costs 8
+/// bytes more, not the 24 of a vector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineNotes(pub Vec<(u16, NoteId)>);
 
 /// The breaks and widths of the lines of a pass.
 struct Lines<'a> {
@@ -1012,7 +1018,7 @@ impl ParsedText {
             words: line[0].pos()..=line[line.len() - 1].pos(),
             first: !std::mem::replace(&mut self.lines_out, true),
             last: last && self.final_window,
-            notes: Vec::new(),
+            notes: None,
         }
     }
 
@@ -1071,8 +1077,12 @@ impl ParsedText {
 
     /// The notes of the words `marked` on a line: the index of the word shown last of each, and
     /// its position.
-    fn line_notes(&mut self, marked: Vec<(usize, SourcePos)>) -> Vec<(u16, NoteId)> {
-        marked.into_iter().filter_map(|(word, pos)| Some((u16::try_from(word).ok()?, self.take_note(pos)?))).collect()
+    fn line_notes(&mut self, marked: Vec<(usize, SourcePos)>) -> Option<Box<LineNotes>> {
+        let notes: Vec<_> = marked
+            .into_iter()
+            .filter_map(|(word, pos)| Some((u16::try_from(word).ok()?, self.take_note(pos)?)))
+            .collect();
+        (!notes.is_empty()).then(|| Box::new(LineNotes(notes)))
     }
 
     /// [`Self::extract_line`] with bidi: each word in its pieces of one level, measured again
@@ -1370,6 +1380,14 @@ fn push_shown(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The references to notes cost a line one pointer: 8 bytes more than the 24 of before
+    /// notes, on 64-bit targets.
+    #[test]
+    fn a_line_takes_one_pointer_for_its_notes() {
+        let pointer = std::mem::size_of::<usize>();
+        assert_eq!(std::mem::size_of::<LineInfo>(), 24usize.next_multiple_of(pointer) + pointer);
+    }
 
     /// A word keeps its face, flags and position in 32 bytes.
     #[test]
