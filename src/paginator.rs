@@ -26,7 +26,7 @@ use std::ops::RangeInclusive;
 
 use paperust_doc::{
     Align, Baseline, Block, Direction, Event, EventSource, Image, ImageHandle, InlineStyle, Insets, MAX_RUN_BYTES,
-    Role, SourcePos,
+    NoteId, Role, SourcePos,
 };
 use paperust_fonts::Style;
 use paperust_hyphen::Hyphenator;
@@ -61,6 +61,11 @@ const MARK: u32 = MAX_WORDS_PER_BLOCK as u32;
 /// Most anchors waiting at once for the page of what follows them, as in the HTML filler before
 /// the paginator; when one more comes, every waiting anchor takes the page on which it came.
 const MAX_PENDING_ANCHORS: usize = 32;
+
+/// Most note bodies found in one batch for the index of the notes ([`Paginator::with_note_index`]):
+/// the batch ends when it holds that many, so that the notes of a book of thousands of them, which
+/// come without a page between them (the notes body of an FB2 book), are taken a few at a time.
+pub const MAX_NOTES_PER_BATCH: usize = 64;
 
 /// One piece of the work of an event.
 #[derive(Debug, Clone, Copy)]
@@ -793,6 +798,11 @@ impl Anchors {
 ///   first anchor of an id counts. When [`MAX_PENDING_ANCHORS`] anchors wait, one more binds
 ///   them all to the pages on which they came.
 /// - `SpaceBelow`: the bottom inset of the open block from now on.
+/// - `NoteRef`: marks the last word of the open block as a reference to the note, which the
+///   line of that word carries ([`TextLine::notes`]); nothing without a word.
+/// - `NoteStart` … `NoteEnd`: a note body, not of the flow: every event between them is left
+///   out, as if it were not there. With [`Paginator::with_note_index`] the note and the position
+///   of its `NoteStart` are kept for [`Paginator::take_notes`].
 ///
 /// The insets of a block ([`paperust_doc::Insets`]) move its lines: `left` and `right` narrow
 /// them, `top` comes before the first line laid out, `bottom` after the last line when the block
@@ -876,6 +886,11 @@ pub struct Paginator {
     broke_at: Option<u32>,
     /// Lines of the open block laid out past the page limit.
     overflow: Overflow,
+    /// The note bodies the events are in ([`Event::NoteStart`]): their events are left out.
+    note_depth: u32,
+    /// The notes found and not taken yet, with the positions of their bodies, once
+    /// [`Paginator::with_note_index`] asked for them.
+    notes: Option<Vec<(NoteId, SourcePos)>>,
 }
 
 impl Paginator {
@@ -921,6 +936,8 @@ impl Paginator {
             part_open: false,
             broke_at: None,
             overflow: Overflow::default(),
+            note_depth: 0,
+            notes: None,
         }
     }
 
@@ -946,6 +963,21 @@ impl Paginator {
     pub fn with_long_blocks(mut self, rule: LongBlocks) -> Self {
         self.long_blocks = rule;
         self
+    }
+
+    /// Keeps the notes whose bodies come ([`Event::NoteStart`]) with the positions of their
+    /// starts, for an index of the notes of the book ([`Paginator::take_notes`]). A batch ends
+    /// once [`MAX_NOTES_PER_BATCH`] wait, with or without a page: the caller takes them between
+    /// batches.
+    pub fn with_note_index(mut self) -> Self {
+        self.notes = Some(Vec::new());
+        self
+    }
+
+    /// The notes found since the last call ([`Paginator::with_note_index`]), in the order of the
+    /// book, each with the position of its body.
+    pub fn take_notes(&mut self) -> Vec<(NoteId, SourcePos)> {
+        self.notes.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
     /// Names the file a page shows for a picture: the `path` of its [`PageElement::Image`].
@@ -1085,6 +1117,9 @@ impl Paginator {
                 Ok(Some(located)) => {
                     soft_breaks += u32::from(matches!(located.event, Event::SoftBreak));
                     self.take(located.event, located.pos, batch.total);
+                    if self.notes.as_ref().is_some_and(|notes| notes.len() >= MAX_NOTES_PER_BATCH) {
+                        break true;
+                    }
                 }
             }
         };
@@ -1095,6 +1130,28 @@ impl Paginator {
     /// Turns an event into steps, or applies it at once when it places nothing. `page` is the page
     /// being filled: the queue is empty when an event is taken.
     fn take(&mut self, event: Event, pos: SourcePos, page: u32) {
+        // Notes place nothing, and the events of their bodies are not there for the flow.
+        match event {
+            Event::NoteStart(_) if self.note_depth > 0 => self.note_depth += 1,
+            Event::NoteEnd => self.note_depth = self.note_depth.saturating_sub(1),
+            _ if self.note_depth > 0 => {}
+            Event::NoteStart(id) => {
+                self.note_depth = 1;
+                if let Some(notes) = self.notes.as_mut() {
+                    notes.push((NoteId::new(pos.spine, id), pos));
+                }
+            }
+            Event::NoteRef { spine, id } => {
+                if let Some(block) = self.block.as_mut().filter(|_| self.open.is_some()) {
+                    block.mark_note(NoteId::new(spine, id));
+                }
+            }
+            _ => self.take_flow(event, pos, page),
+        }
+    }
+
+    /// [`Self::take`] for an event of the flow.
+    fn take_flow(&mut self, event: Event, pos: SourcePos, page: u32) {
         if !matches!(event, Event::PageBreak) {
             self.start_waiting_chapter(page);
         }
@@ -1234,6 +1291,7 @@ impl Paginator {
             Event::PageBreak => self.steps.extend([Step::Drain, Step::PageBreak]),
             Event::BlockEnd => self.end_block(),
             Event::Anchor(id) => self.anchors.get_or_insert_default().defer(pos.spine, id, page),
+            Event::NoteRef { .. } | Event::NoteStart(_) | Event::NoteEnd => {}
         }
     }
 
@@ -1658,6 +1716,17 @@ impl<S: EventSource> Paginated<S> {
     pub fn with_html_blocks(mut self) -> Self {
         self.paginator = self.paginator.with_html_blocks();
         self
+    }
+
+    /// Keeps the notes found for an index of them; see [`Paginator::with_note_index`].
+    pub fn with_note_index(mut self) -> Self {
+        self.paginator = self.paginator.with_note_index();
+        self
+    }
+
+    /// The notes found since the last call; see [`Paginator::take_notes`].
+    pub fn take_notes(&mut self) -> Vec<(NoteId, SourcePos)> {
+        self.paginator.take_notes()
     }
 
     /// The source.

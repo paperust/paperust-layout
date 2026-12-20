@@ -82,7 +82,13 @@ own page cache).
   `Anchor` events bound to the page of the first line or picture after them
   (`anchor_page(spine, id)`, `part_start(spine)`, `parts_done`), and a block whose line breaking
   passes the page limit is broken to its end, its extra lines waiting for the next batch, so the
-  batch size does not change the pages here either. `Paginated` pairs a source with it as a
+  batch size does not change the pages here either. Notes: a `NoteRef` marks the last word of
+  the open block, which its line carries as a `LineNote` (`TextLine::notes`: the index of the
+  word, of a word split by hyphenation its last piece, and the `NoteId`), and the events between
+  `NoteStart` and `NoteEnd` (a note body) are left out of the flow; `with_note_index` keeps each
+  note found with the position of its body for `take_notes`, a batch ending once
+  `MAX_NOTES_PER_BATCH` (64) wait. The events of one note (`NoteEvents` of paperust-doc) are laid
+  out alone as any document. `Paginated` pairs a source with it as a
   `ContentParser`. Every format goes through it; the formats themselves are read by the
   `TextSource`, `MarkdownSource`, `Fb2Source` and `HtmlSource` of paperust-formats.
 - `ContentParser`: the trait of a book parser, resumable in batches: `parse_pages` with a page
@@ -125,7 +131,9 @@ own page cache).
   `MAX_WORDS_PER_BLOCK` words), the first page of each file of the book, the anchors bound so far
   (a 64-bit hash of each id with its page; the source sends only the ids something refers to)
   and at most 32 anchors waiting for their page. A word in the block keeps its position in 6
-  bytes of padding it had anyway: the block takes no more memory.
+  bytes of padding it had anyway: the block takes no more memory. A reference to a note is a
+  bit of the word and 24 bytes in its block until its line is laid out, and 12 on its line;
+  with `with_note_index`, at most `MAX_NOTES_PER_BATCH` notes wait for the caller.
 - `MAX_SECTIONS` (1000) chapters are kept per book and `MAX_SECTION_TITLE_BYTES` (120) bytes per
   title; `Section::push_title_word` and the sources enforce the second, the `Paginator` and the
   format parsers the first.
