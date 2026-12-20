@@ -25,10 +25,11 @@ pub struct LayoutSettings {
     pub typesetting: Typesetting,
 }
 
-/// The typesetting rules that came with [`LAYOUT_VERSION`] 3 and 4, each of which can be turned
-/// off, so that a test shows which pages each one changes and why. With the rules of version 3
-/// alone ([`Typesetting::VERSION_3`]) the pages are those of version 3; the reader lays out with
-/// all of them on ([`Typesetting::default`], [`Typesetting::VERSION_4`]).
+/// The typesetting rules that came with [`LAYOUT_VERSION`] 3, 4 and 5, each of which can be
+/// turned off, so that a test shows which pages each one changes and why. With the rules of
+/// version 3 alone ([`Typesetting::VERSION_3`]) the pages are those of version 3, with those of
+/// version 4 ([`Typesetting::VERSION_4`]) those of version 4; the reader lays out with all of
+/// them on ([`Typesetting::default`], [`Typesetting::VERSION_5`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Typesetting {
     /// The first piece of a word split at a line end carries a flag that shows its hyphen, and
@@ -88,7 +89,7 @@ pub struct Typesetting {
     /// space between them (a justified line stretches them like spaces). Off, as in versions
     /// 2 and 3: every CJK character is a word of its own, with a space before it.
     pub cjk_breaks: bool,
-    /// Headings at larger sizes of the font ([`HEADING_SIZES`]): a heading block
+    /// Version 5: headings at larger sizes of the font ([`HEADING_SIZES`]): a heading block
     /// (`Role::Heading`) without a size of its own ([`paperust_doc::Block::size`]) is drawn at
     /// the size of the font nearest to that of its level, its lines as tall as that size's.
     /// Off, at the size of the body text, as in version 4. A font of one size draws every
@@ -121,10 +122,10 @@ const NORMAL_LINE_HEIGHT: u32 = 120;
 
 impl Typesetting {
     /// Every rule on: the pages of the current version.
-    pub const CURRENT: Self = Self::VERSION_4;
+    pub const CURRENT: Self = Self::VERSION_5;
 
-    /// Every rule on: the pages of version 4.
-    pub const VERSION_4: Self = Self {
+    /// Every rule on: the pages of version 5.
+    pub const VERSION_5: Self = Self {
         hyphen_flag: true,
         spread_leftover: true,
         indent_box: true,
@@ -135,11 +136,15 @@ impl Typesetting {
         advance_widths: true,
         bidi: true,
         cjk_breaks: true,
-        heading_sizes: false,
+        heading_sizes: true,
     };
 
-    /// The rules of version 3, without those of version 4: the pages of version 3, kept for the
-    /// tests that show what version 4 changed.
+    /// The rules of version 4, without that of version 5: the pages of version 4, kept for the
+    /// tests that show what version 5 changed.
+    pub const VERSION_4: Self = Self { heading_sizes: false, ..Self::VERSION_5 };
+
+    /// The rules of version 3, without those of versions 4 and 5: the pages of version 3, kept
+    /// for the tests that show what version 4 changed.
     pub const VERSION_3: Self = Self {
         fractional_advances: false,
         kerning: false,
@@ -202,8 +207,11 @@ impl Default for Typesetting {
 /// older version for current ones. Version 2 has the starts: they came with pages that did not
 /// change, and the page cache of the reader that stores them has a format version of its own.
 /// Version 3 has the rules of [`Typesetting`] up to `keep_with_next`, version 4 the fractional
-/// advances, the kerning, the advance widths, bidi and the CJK line breaks.
-pub const LAYOUT_VERSION: u32 = 4;
+/// advances, the kerning, the advance widths, bidi and the CJK line breaks, version 5 the
+/// typographic scale: the sizes of headings ([`Typesetting::heading_sizes`]) and those that the
+/// source gives blocks and runs (`Block::size`, `Block::line_height`, `InlineStyle::size` and
+/// `small_caps`), drawn at the nearest size of the font.
+pub const LAYOUT_VERSION: u32 = 5;
 
 impl LayoutSettings {
     /// Height of one text line in pixels for a font line height.
