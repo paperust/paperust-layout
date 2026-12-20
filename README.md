@@ -27,7 +27,22 @@ own page cache).
 - `TextMeasure` is the font metrics trait; `FontMeasure` implements it over a `FontFamily` of
   [paperust-fonts](https://github.com/paperust/paperust-fonts) with the `Shaper` the renderer
   draws with (`FontMeasure::with_shaper`; the shaper of `Typesetting::CURRENT` with `new`, the
-  shaping of version 3 with a `Spacing` with `with_spacing`), so the two cannot drift.
+  shaping of version 3 with a `Spacing` with `with_spacing`), so the two cannot drift; over the
+  families of the sizes of a font (`with_sizes`, up to `MAX_SIZES`, the body text in one of
+  them) it measures each size step with its family (`at_step`) and finds the step nearest to a
+  size in percent by the ratio of the line heights (`size_step`); a font of one size has step 0
+  only, and every size is drawn at it.
+- Sizes (the typographic scale): a word has a `Face` (style, size step, small capitals) and a
+  `LineWord` its `size` step. A block is laid out at the size of its `Block::size` (percent of
+  the body text, a style sheet's `font-size`), else at that of its heading level
+  (`HEADING_SIZES`, with `Typesetting::heading_sizes`), else at the body size; a run at its
+  `InlineStyle::size` in percent of its block's. Its spaces and indent are of its size, each
+  line is as tall as the line height of its largest size (and of its block's), times the line
+  height of a `Block::line_height` (`line_height_scale`: in percent of the font size as CSS
+  gives it, against `normal` at 1.2, never closer than the font's nor more than twice as far).
+  A word in small capitals (`InlineStyle::small_caps`) is drawn as runs of capitals and of
+  lowercase letters made capitals at the size of `SMALL_CAPS_PERCENT` (the next smaller step),
+  each a `LineWord` of the line.
 - `Page`, `PageElement` (a `Line` of `LineWord`s, or an `Image` with the path of a converted
   BMP), `TextLine`. A page has its `start`: the position in the source (`SourcePos` of
   paperust-doc) of its first word or picture. Every word has the position of its run plus its
@@ -86,7 +101,8 @@ own page cache).
   resolved into levels by UAX #9 of paperust-text with the words around them, a word of two
   directions drawn in pieces of one (`LineWord::rtl`), each line reordered) and `cjk_breaks`
   (CJK words broken at the opportunities of UAX #14 with kinsoku, their pieces glued, the gap
-  between two pieces at the lower of their levels);
+  between two pieces at the lower of their levels), and `heading_sizes` (headings at the sizes
+  of their levels);
   `Typesetting::shaper` gives the measure and the renderer the same `TextShaper`. `CURRENT`
   (`VERSION_4`) turns every rule on, `VERSION_3` gives the pages of version 3, and a test can
   turn one rule off.

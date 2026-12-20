@@ -17,23 +17,38 @@ pub enum BlockStyle {
 /// A word and its horizontal position in the line: the left edge of the run it is drawn as.
 /// With bidi ([`crate::Typesetting::bidi`]) a word of more than one direction is drawn as
 /// several, one per piece of one direction, in the order of the text (their `x` give the order
-/// on the line), and `rtl` says that the piece is drawn right to left.
+/// on the line), and `rtl` says that the piece is drawn right to left. A word in small capitals
+/// is drawn as several too, one per run of capitals and of lowercase letters made capitals.
 #[derive(Clone, PartialEq, Eq)]
 pub struct LineWord {
     pub text: Vec<u8>,
     pub x: u16,
     pub style: Style,
     pub rtl: bool,
+    /// The size step it is drawn at ([`crate::TextMeasure::size_step`]): 0 the size of the
+    /// body text, 1 the next larger size of the font, -1 the next smaller. The words of a line
+    /// share a baseline, below the top of the line by the largest ascender among their sizes.
+    pub size: i8,
 }
 
-/// As derived, with `rtl` shown only when it is set, so that the debug form of the pages that
-/// have no right-to-left piece, which tests hash into digests, is that of before the field.
+impl LineWord {
+    /// A word drawn left to right at the size of the body text.
+    pub fn new(text: Vec<u8>, x: u16, style: Style) -> Self {
+        Self { text, x, style, rtl: false, size: 0 }
+    }
+}
+
+/// As derived, with `rtl` and `size` shown only when they are set, so that the debug form of
+/// the pages that have neither, which tests hash into digests, is that of before the fields.
 impl fmt::Debug for LineWord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut word = f.debug_struct("LineWord");
         word.field("text", &self.text).field("x", &self.x).field("style", &self.style);
         if self.rtl {
             word.field("rtl", &self.rtl);
+        }
+        if self.size != 0 {
+            word.field("size", &self.size);
         }
         word.finish()
     }
@@ -92,10 +107,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_word_shows_rtl_only_when_set() {
-        let word = LineWord { text: b"ab".to_vec(), x: 3, style: Style::Bold, rtl: false };
+    fn a_word_shows_rtl_and_size_only_when_set() {
+        let word = LineWord::new(b"ab".to_vec(), 3, Style::Bold);
         assert_eq!(format!("{word:?}"), "LineWord { text: [97, 98], x: 3, style: Bold }");
         let word = LineWord { rtl: true, ..word };
         assert_eq!(format!("{word:?}"), "LineWord { text: [97, 98], x: 3, style: Bold, rtl: true }");
+        let word = LineWord { rtl: false, size: -1, ..word };
+        assert_eq!(format!("{word:?}"), "LineWord { text: [97, 98], x: 3, style: Bold, size: -1 }");
     }
 }

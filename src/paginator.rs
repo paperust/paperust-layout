@@ -31,11 +31,11 @@ use paperust_doc::{
 use paperust_fonts::Style;
 use paperust_hyphen::Hyphenator;
 
-use crate::config::{LayoutSettings, Typesetting};
+use crate::config::{LayoutSettings, Typesetting, heading_size, line_height_scale};
 use crate::content::{ContentParser, MAX_SECTIONS, Section, push_title_word};
-use crate::measure::TextMeasure;
+use crate::measure::{TextMeasure, sized};
 use crate::page::{BlockStyle, Page, PageElement, TextLine};
-use crate::parsed_text::{LayoutContext, LineInfo, MAX_WORDS_PER_BLOCK, ParsedText};
+use crate::parsed_text::{Face, LayoutContext, LineInfo, MAX_WORDS_PER_BLOCK, ParsedText};
 
 /// The most heading lines that go to the next page with the block after them
 /// ([`Typesetting::keep_with_next`]): more are text in a heading block, such as a heading left
@@ -340,8 +340,25 @@ struct Batch<'a> {
     /// Pages emitted since the start of the document.
     total: u32,
     line_height: i32,
+    /// The factor of the settings on the line height of the font.
+    line_compression: f32,
     viewport_height: i32,
     typesetting: Typesetting,
+}
+
+impl Batch<'_> {
+    /// The height of a line of a font of `font_line_height`, by the settings.
+    fn settings_line_height(&self, font_line_height: i32) -> i32 {
+        (font_line_height as f32 * self.line_compression) as i32
+    }
+}
+
+/// Where a line goes across and how tall it is, and whether it is of a heading.
+#[derive(Clone, Copy)]
+struct LineAt {
+    x: i16,
+    height: i32,
+    heading: bool,
 }
 
 /// How a line was put on a page.
@@ -357,10 +374,11 @@ impl Batch<'_> {
     /// Adds a line, of a heading if `heading`, starting a new page when the current one is full,
     /// and taking lines of the page before along to keep them with it
     /// ([`Typesetting::widows_orphans`], [`Typesetting::keep_with_next`]).
-    fn add_line(&mut self, sheet: &mut Sheet, line: TextLine, info: &LineInfo, x: i16, heading: bool) -> Placed {
+    fn add_line(&mut self, sheet: &mut Sheet, line: TextLine, info: &LineInfo, at: LineAt) -> Placed {
+        let LineAt { x, height, heading } = at;
         let mut placed = Placed { within_limit: true, moved: None };
-        if sheet.y + self.line_height > self.viewport_height {
-            let cut = sheet.cut(info, self.typesetting, self.line_height, self.viewport_height);
+        if sheet.y + height > self.viewport_height {
+            let cut = sheet.cut(info, self.typesetting, height, self.viewport_height);
             let (tail, y) = (sheet.tail, sheet.y);
             // The fresh page gets a vector as large as the full one, so that filling it does
             // not grow it from the few lines carried.
@@ -379,7 +397,7 @@ impl Batch<'_> {
         let (index, y) = (sheet.page.elements.len(), sheet.y);
         sheet.push(PageElement::Line { line, x, y: y as i16 }, *info.words.start());
         sheet.note_line(index, info, y, heading);
-        sheet.y += self.line_height;
+        sheet.y += height;
         placed
     }
 
@@ -411,6 +429,10 @@ struct Placing<'a, 'b> {
     batch: &'a mut Batch<'b>,
     x: i16,
     heading: bool,
+    /// The size step of the block, and its line height in percent of its font's
+    /// ([`crate::config::line_height_scale`]).
+    size: i8,
+    line_scale: u16,
     first_page: &'a mut Option<BlockPage>,
     anchors: Option<&'a mut Anchors>,
     chapters: &'a mut Chapters,
@@ -496,14 +518,15 @@ fn drain(
     placing: Placing,
     should_abort: &mut dyn FnMut() -> bool,
 ) -> Drained {
-    let Placing { sheet, batch, x, heading, first_page, mut anchors, chapters } = placing;
+    let Placing { sheet, batch, x, heading, size, line_scale, first_page, mut anchors, chapters } = placing;
     let within_limit = Cell::new(true);
     let mut place = |line: TextLine, info: LineInfo, overflow: &mut Vec<SpannedLine>| {
         if !within_limit.get() {
             overflow.push((line, info));
             return;
         }
-        let placed = batch.add_line(sheet, line, &info, x, heading);
+        let height = line_height(&line, context.measure, batch, size, line_scale);
+        let placed = batch.add_line(sheet, line, &info, LineAt { x, height, heading });
         if !placed.within_limit {
             within_limit.set(false);
         }
@@ -553,6 +576,18 @@ fn drain(
         (true, true) => Drained::Done,
         (true, false) => Drained::Aborted,
     }
+}
+
+/// The height of a line: the line height of the largest size among the block's (`size`) and
+/// its words', at the line spacing of the settings, and of the block (`scale`, in percent).
+fn line_height(line: &TextLine, measure: &dyn TextMeasure, batch: &Batch, size: i8, scale: u16) -> i32 {
+    let largest = line.words.iter().map(|word| word.size).max().map_or(size, |largest| largest.max(size));
+    let height = if largest == 0 {
+        batch.line_height
+    } else {
+        batch.settings_line_height(sized(measure, largest).line_height())
+    };
+    if scale == 100 { height } else { (i64::from(height) * i64::from(scale) / 100) as i32 }
 }
 
 fn font_style(style: InlineStyle) -> Style {
@@ -789,7 +824,14 @@ pub struct Paginator {
     run: Vec<u8>,
     cursor: u32,
     run_style: Style,
+    /// The size of the run in percent of its block's, and whether it is in small capitals.
+    run_size: u16,
+    run_small_caps: bool,
     run_pos: SourcePos,
+    /// The size step of the open block ([`Face::size`]) and its line height in percent of its
+    /// font's.
+    block_size: i8,
+    line_scale: u16,
     /// The position of the last word added to a block: no word comes before it.
     last_word: SourcePos,
     steps: Steps,
@@ -845,7 +887,11 @@ impl Paginator {
             run: Vec::new(),
             cursor: 0,
             run_style: Style::Regular,
+            run_size: 100,
+            run_small_caps: false,
             run_pos: SourcePos::START,
+            block_size: 0,
+            line_scale: 100,
             last_word: SourcePos::START,
             steps: Steps::EMPTY,
             finished: false,
@@ -996,6 +1042,7 @@ impl Paginator {
             created: 0,
             total: self.pages,
             line_height: self.settings.line_height(measure.line_height()),
+            line_compression: self.settings.line_compression,
             viewport_height: i32::from(self.settings.viewport_height),
             typesetting: self.settings.typesetting,
         };
@@ -1086,7 +1133,7 @@ impl Paginator {
                 self.run.clear();
                 self.run.extend_from_slice(text);
                 self.cursor = 0;
-                self.run_style = font_style(style);
+                self.set_run_style(style);
                 self.run_pos = pos;
                 self.steps.push_back(Step::Words);
                 // The words name the chapter that waits for its first line, or the last one.
@@ -1155,7 +1202,7 @@ impl Paginator {
                 self.run.clear();
                 self.run.extend_from_slice(text);
                 self.cursor = 0;
-                self.run_style = font_style(style);
+                self.set_run_style(style);
                 self.run_pos = pos;
                 self.steps.push_back(Step::Marker);
             }
@@ -1245,7 +1292,10 @@ impl Paginator {
         }
     }
 
-    fn new_block(&self, block: Block) -> ParsedText {
+    /// The words of a block that opens, at its size, which [`Self::block_size`] and
+    /// [`Self::line_scale`] now hold.
+    fn new_block(&mut self, block: Block, measure: &dyn TextMeasure) -> ParsedText {
+        self.size_block(block, measure);
         let mut text = ParsedText::new(
             self.block_style(block.align),
             self.settings.indent_level,
@@ -1253,9 +1303,36 @@ impl Paginator {
             false,
         )
         .with_typesetting(self.settings.typesetting)
-        .with_indent(block.indent);
+        .with_indent(block.indent)
+        .with_size(self.block_size);
         text.set_direction(self.direction);
         text
+    }
+
+    /// The size step of a block and its line height: its own size, or that of a heading of its
+    /// level ([`Typesetting::heading_sizes`]), or the body text's.
+    fn size_block(&mut self, block: Block, measure: &dyn TextMeasure) {
+        self.block_size = match (block.size, block.role) {
+            (Some(size), _) => measure.size_step(0, size),
+            (None, Role::Heading(level)) if self.settings.typesetting.heading_sizes => {
+                measure.size_step(0, heading_size(level))
+            }
+            _ => 0,
+        };
+        self.line_scale = block.line_height.map_or(100, line_height_scale);
+    }
+
+    /// The style of the words of the run that came.
+    fn set_run_style(&mut self, style: InlineStyle) {
+        self.run_style = font_style(style);
+        (self.run_size, self.run_small_caps) = (style.size, style.small_caps);
+    }
+
+    /// The face of the words of the run, in the open block.
+    fn run_face(&self, measure: &dyn TextMeasure) -> Face {
+        let size =
+            if self.run_size == 100 { self.block_size } else { measure.size_step(self.block_size, self.run_size) };
+        Face { style: self.run_style, size, small_caps: self.run_small_caps }
     }
 
     /// Runs the queued steps until the queue is empty or the batch has to stop.
@@ -1269,7 +1346,7 @@ impl Paginator {
             match step {
                 Step::Open => {
                     let block = self.opening;
-                    self.block = Some(self.new_block(block));
+                    self.block = Some(self.new_block(block, measure));
                     self.open = Some(block);
                     (self.block_page, self.chapter) = (None, None);
                     self.mark = MARK;
@@ -1277,12 +1354,14 @@ impl Paginator {
                 Step::Restyle => {
                     let block = self.opening;
                     let style = self.block_style(block.align);
+                    self.size_block(block, measure);
                     match self.block.as_mut() {
                         Some(text) => {
                             text.set_style(style);
                             text.set_indent(block.indent);
+                            text.set_size(self.block_size);
                         }
-                        None => self.block = Some(self.new_block(block)),
+                        None => self.block = Some(self.new_block(block, measure)),
                     }
                     self.open = Some(block);
                     (self.block_page, self.chapter) = (None, None);
@@ -1290,8 +1369,9 @@ impl Paginator {
                 Step::Words => {
                     let open = *self.open.get_or_insert(Block::PARAGRAPH);
                     if self.block.is_none() {
-                        self.block = Some(self.new_block(open));
+                        self.block = Some(self.new_block(open, measure));
                     }
+                    let face = self.run_face(measure);
                     while let Some((start, end)) = next_word(&self.run, self.cursor as usize) {
                         let pos = self.word_pos(start);
                         let Some(block) = self.block.as_mut() else { break };
@@ -1305,7 +1385,7 @@ impl Paginator {
                             anchors.note_word(pos);
                         }
                         // The last CJK character split out of it is the last word.
-                        self.last_word = self.last_word.max(block.add_word(word, self.run_style, pos));
+                        self.last_word = self.last_word.max(block.add_word_in(word, face, pos));
                         // A run is at most `MAX_RUN_BYTES` long.
                         self.cursor = u32::try_from(end).unwrap_or(u32::MAX);
                         // `Cut` goes on in a fresh piece; `MovingMark` keeps the block.
@@ -1327,14 +1407,15 @@ impl Paginator {
                 Step::Marker => {
                     let open = *self.open.get_or_insert(Block::PARAGRAPH);
                     if self.block.is_none() {
-                        self.block = Some(self.new_block(open));
+                        self.block = Some(self.new_block(open, measure));
                     }
+                    let face = self.run_face(measure);
                     let pos = self.word_pos(0);
                     if let Some(block) = self.block.as_mut() {
                         if let Some(anchors) = self.anchors.as_deref_mut() {
                             anchors.note_word(pos);
                         }
-                        let last = block.add_word(std::mem::take(&mut self.run), self.run_style, pos);
+                        let last = block.add_word_in(std::mem::take(&mut self.run), face, pos);
                         self.last_word = self.last_word.max(last);
                     }
                 }
@@ -1363,6 +1444,8 @@ impl Paginator {
                         // The HTML filler kept the left inset in 16 bits.
                         x: insets.left as i16,
                         heading: matches!(self.open, Some(Block { role: Role::Heading(_), .. })),
+                        size: self.block_size,
+                        line_scale: self.line_scale,
                         first_page: &mut self.block_page,
                         anchors: self.anchors.as_deref_mut(),
                         chapters: &mut self.chapters,
@@ -1421,7 +1504,7 @@ impl Paginator {
                 }
                 Step::Continue => {
                     if let Some(open) = self.open {
-                        self.block = Some(self.new_block(open));
+                        self.block = Some(self.new_block(open, measure));
                         self.mark = MARK;
                     }
                 }
