@@ -74,39 +74,18 @@ impl fmt::Debug for LineWord {
 }
 
 /// One line of text.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextLine {
     pub words: Vec<LineWord>,
     pub style: BlockStyle,
-    /// The words of the line that are references to notes ([`paperust_doc::Event::NoteRef`]),
-    /// in the order of the words.
-    pub notes: Vec<LineNote>,
 }
 
-impl TextLine {
-    /// A line of these words, without notes.
-    pub fn new(words: Vec<LineWord>, style: BlockStyle) -> Self {
-        Self { words, style, notes: Vec::new() }
-    }
-}
-
-impl fmt::Debug for TextLine {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // As derived, with `notes` shown only when there are any, so that the debug form of the
-        // pages without them, which tests hash into digests, is that of before the field.
-        let mut line = f.debug_struct("TextLine");
-        line.field("words", &self.words).field("style", &self.style);
-        if !self.notes.is_empty() {
-            line.field("notes", &self.notes);
-        }
-        line.finish()
-    }
-}
-
-/// A word of a line that refers to a note: the index of the word in [`TextLine::words`] (of a
-/// word drawn in pieces, the last piece) and the note.
+/// A word of a page that refers to a note ([`paperust_doc::Event::NoteRef`]): the index of its
+/// line in [`Page::elements`], of the word in [`TextLine::words`] (of a word drawn in pieces,
+/// the last piece), and the note.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LineNote {
+pub struct PageNote {
+    pub line: u16,
     pub word: u16,
     pub note: NoteId,
 }
@@ -128,7 +107,7 @@ pub enum PageElement {
     },
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Page {
     pub elements: Vec<PageElement>,
     /// Where the page starts in the source: the position of its first word, or of its first
@@ -140,6 +119,22 @@ pub struct Page {
     /// is found in any layout as the last page that starts at or before its position (the last
     /// of pages with equal starts).
     pub start: SourcePos,
+    /// The words of the page that refer to notes, in the order of the lines and their words: one
+    /// list for the page, so that a line without references costs nothing.
+    pub notes: Vec<PageNote>,
+}
+
+impl fmt::Debug for Page {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // As derived, with `notes` shown only when there are any, so that the debug form of the
+        // pages without them, which tests hash into digests, is that of before the field.
+        let mut page = f.debug_struct("Page");
+        page.field("elements", &self.elements).field("start", &self.start);
+        if !self.notes.is_empty() {
+            page.field("notes", &self.notes);
+        }
+        page.finish()
+    }
 }
 
 impl Page {

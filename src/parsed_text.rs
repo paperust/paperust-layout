@@ -11,7 +11,7 @@ use paperust_text::{Codepoints, Scripts, linebreak};
 
 use crate::config::Typesetting;
 use crate::measure::{SMALL_CAPS_PERCENT, TextMeasure, indent_text, sized, small_caps_runs};
-use crate::page::{BlockStyle, LineNote, LineWord, TextLine};
+use crate::page::{BlockStyle, LineWord, TextLine};
 
 /// Upper bound on the words laid out in one pass. A longer block is laid out in windows of this
 /// size, so the working memory stays bounded for pathological "paragraphs" such as source files.
@@ -279,6 +279,9 @@ pub struct LineInfo {
     pub first: bool,
     /// The last line of the block, as far as it has words.
     pub last: bool,
+    /// The words of the line that refer to notes: the index of each in [`TextLine::words`], and
+    /// its note. Empty, so free, on most lines; the paginator moves them to the page.
+    pub notes: Vec<(u16, NoteId)>,
 }
 
 /// The breaks and widths of the lines of a pass.
@@ -433,7 +436,7 @@ impl ParsedText {
     }
 
     /// Marks the last word as a reference to the note `note`, which its line carries
-    /// ([`TextLine::notes`]); a word marked before keeps the last note. False without a word.
+    /// ([`LineInfo::notes`]); a word marked before keeps the last note. False without a word.
     pub fn mark_note(&mut self, note: NoteId) -> bool {
         let Some(word) = self.words.back_mut() else { return false };
         let pos = word.pos();
@@ -1009,6 +1012,7 @@ impl ParsedText {
             words: line[0].pos()..=line[line.len() - 1].pos(),
             first: !std::mem::replace(&mut self.lines_out, true),
             last: last && self.final_window,
+            notes: Vec::new(),
         }
     }
 
@@ -1060,17 +1064,15 @@ impl ParsedText {
             }
         }
 
-        let notes = self.line_notes(marked);
-        process_line(TextLine { words, style, notes }, info);
+        let mut info = info;
+        info.notes = self.line_notes(marked);
+        process_line(TextLine { words, style }, info);
     }
 
     /// The notes of the words `marked` on a line: the index of the word shown last of each, and
     /// its position.
-    fn line_notes(&mut self, marked: Vec<(usize, SourcePos)>) -> Vec<LineNote> {
-        marked
-            .into_iter()
-            .filter_map(|(word, pos)| Some(LineNote { word: u16::try_from(word).ok()?, note: self.take_note(pos)? }))
-            .collect()
+    fn line_notes(&mut self, marked: Vec<(usize, SourcePos)>) -> Vec<(u16, NoteId)> {
+        marked.into_iter().filter_map(|(word, pos)| Some((u16::try_from(word).ok()?, self.take_note(pos)?))).collect()
     }
 
     /// [`Self::extract_line`] with bidi: each word in its pieces of one level, measured again
@@ -1183,8 +1185,9 @@ impl ParsedText {
                 marked.push((words.len() - 1, word.pos()));
             }
         }
-        let notes = self.line_notes(marked);
-        process_line(TextLine { words, style, notes }, info);
+        let mut info = info;
+        info.notes = self.line_notes(marked);
+        process_line(TextLine { words, style }, info);
     }
 
     /// Splits words wider than the page into pieces that fit: at their soft hyphens if they have

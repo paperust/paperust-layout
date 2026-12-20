@@ -83,8 +83,9 @@ own page cache).
   (`anchor_page(spine, id)`, `part_start(spine)`, `parts_done`), and a block whose line breaking
   passes the page limit is broken to its end, its extra lines waiting for the next batch, so the
   batch size does not change the pages here either. Notes: a `NoteRef` marks the last word of
-  the open block, which its line carries as a `LineNote` (`TextLine::notes`: the index of the
-  word, of a word split by hyphenation its last piece, and the `NoteId`), and the events between
+  the open block, which its page keeps as a `PageNote` (`Page::notes`, one list per page: the
+  index of the line, of the word, of a word split by hyphenation its last piece, and the
+  `NoteId`; it moves with a line carried to the next page), and the events between
   `NoteStart` and `NoteEnd` (a note body) are left out of the flow; `with_note_index` keeps each
   note found with the position of its body for `take_notes`, a batch ending once
   `MAX_NOTES_PER_BATCH` (64) wait. The events of one note (`NoteEvents` of paperust-doc) are laid
@@ -132,7 +133,8 @@ own page cache).
   (a 64-bit hash of each id with its page; the source sends only the ids something refers to)
   and at most 32 anchors waiting for their page. A word in the block keeps its position in 6
   bytes of padding it had anyway: the block takes no more memory. A reference to a note is a
-  bit of the word and 24 bytes in its block until its line is laid out, and 12 on its line;
+  bit of the word and 24 bytes in its block until its line is laid out, and 16 on its page (a
+  page without references, and every line, pay nothing more);
   with `with_note_index`, at most `MAX_NOTES_PER_BATCH` notes wait for the caller.
 - `MAX_SECTIONS` (1000) chapters are kept per book and `MAX_SECTION_TITLE_BYTES` (120) bytes per
   title; `Section::push_title_word` and the sources enforce the second, the `Paginator` and the

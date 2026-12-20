@@ -34,7 +34,7 @@ use paperust_hyphen::Hyphenator;
 use crate::config::{LayoutSettings, Typesetting, heading_size, line_height_scale};
 use crate::content::{ContentParser, MAX_SECTIONS, Section, push_title_word};
 use crate::measure::{TextMeasure, sized};
-use crate::page::{BlockStyle, Page, PageElement, TextLine};
+use crate::page::{BlockStyle, Page, PageElement, PageNote, TextLine};
 use crate::parsed_text::{Face, LayoutContext, LineInfo, MAX_WORDS_PER_BLOCK, ParsedText};
 
 /// The most heading lines that go to the next page with the block after them
@@ -321,8 +321,11 @@ impl Sheet {
 
     /// Puts the lines `carried` from `cut` on, which left the page before, at the top of this
     /// fresh one, and the tail of the page before with them; `y` was the next line's place there.
-    fn carry(&mut self, cut: Cut, carried: Vec<PageElement>, tail: Tail, y: i32) {
+    fn carry(&mut self, cut: Cut, carried: Vec<PageElement>, mut notes: Vec<PageNote>, tail: Tail, y: i32) {
         self.page.elements = carried;
+        let first = u16::try_from(cut.index()).unwrap_or(u16::MAX);
+        notes.iter_mut().for_each(|note| note.line = note.line.saturating_sub(first));
+        self.page.notes = notes;
         for element in &mut self.page.elements {
             if let PageElement::Line { y, .. } = element {
                 *y -= cut.y as i16;
@@ -391,16 +394,22 @@ impl Batch<'_> {
                 let elements = &mut sheet.page.elements;
                 let mut carried = Vec::with_capacity(elements.capacity());
                 carried.extend(elements.drain(cut.index()..));
-                carried
+                // The references of the lines carried go with them.
+                let notes = &mut sheet.page.notes;
+                let first = notes.partition_point(|note| usize::from(note.line) < cut.index());
+                (carried, notes.split_off(first))
             });
             placed.within_limit = self.complete_page(sheet);
-            if let (Some(cut), Some(carried)) = (cut, carried) {
-                sheet.carry(cut, carried, tail, y);
+            if let (Some(cut), Some((carried, notes))) = (cut, carried) {
+                sheet.carry(cut, carried, notes, tail, y);
                 placed.moved = Some(Moved { page: self.total - 1, from: cut.index });
             }
         }
         let (index, y) = (sheet.page.elements.len(), sheet.y);
         sheet.push(PageElement::Line { line, x, y: y as i16 }, *info.words.start());
+        if let Ok(line) = u16::try_from(index) {
+            sheet.page.notes.extend(info.notes.iter().map(|&(word, note)| PageNote { line, word, note }));
+        }
         sheet.note_line(index, info, y, heading);
         sheet.y += height;
         placed
