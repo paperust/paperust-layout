@@ -102,8 +102,10 @@ own page cache).
   directions drawn in pieces of one (`LineWord::rtl`), each line reordered) and `cjk_breaks`
   (CJK words broken at the opportunities of UAX #14 with kinsoku, their pieces glued, the gap
   between two pieces at the lower of their levels), and of version 5 `heading_sizes` (headings
-  at the sizes of their levels; version 5 also lays out the sizes, line heights and small
-  capitals that the source gives, which its parser can turn off);
+  of levels 1 and 2 up to two and one sizes up, limited by the largest size of the font; version
+  5 also lays out the sizes, line heights, small capitals and raised or lowered runs that the
+  source gives, which its parser can turn off) and `joined_runs` (a run with `glue` goes on the
+  word before it, with no space and no line break between them);
   `Typesetting::shaper` gives the measure and the renderer the same `TextShaper`. `CURRENT`
   (`VERSION_5`) turns every rule on, `VERSION_4` and `VERSION_3` give the pages of those
   versions, and a test can turn one rule off.

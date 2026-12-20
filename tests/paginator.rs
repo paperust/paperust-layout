@@ -3,8 +3,8 @@
 use std::io;
 
 use paperust_doc::{
-    Align, Block, Direction, Event, EventSource, Image, ImageHandle, InlineStyle, Insets, Located, MAX_RUN_BYTES,
-    Progress, Role, SourcePos,
+    Align, Baseline, Block, Direction, Event, EventSource, Image, ImageHandle, InlineStyle, Insets, Located,
+    MAX_RUN_BYTES, Progress, Role, SourcePos,
 };
 use paperust_fonts::Style;
 use paperust_layout::{
@@ -40,6 +40,8 @@ enum Owned {
     Direction(Direction),
     BlockStart(Block),
     Run(String, InlineStyle),
+    /// A run with `glue`: its first word goes on the last word of the run before.
+    Glued(String, InlineStyle),
     LineBreak,
     SoftBreak,
     Chapter(String),
@@ -80,7 +82,7 @@ impl Script {
 /// The bytes an event takes in the file of a [`Script`].
 fn event_len(event: &Owned) -> u32 {
     match event {
-        Owned::Run(text, _) | Owned::Marker(text, _) => text.len() as u32 + 1,
+        Owned::Run(text, _) | Owned::Glued(text, _) | Owned::Marker(text, _) => text.len() as u32 + 1,
         _ => 1,
     }
 }
@@ -105,7 +107,7 @@ fn positions(events: &[Owned]) -> (Vec<Content>, Vec<SourcePos>) {
         let pos = SourcePos::new(spine, byte);
         at.push(pos);
         match event {
-            Owned::Run(text, _) => {
+            Owned::Run(text, _) | Owned::Glued(text, _) => {
                 let mut offset = 0;
                 for word in text.split(' ') {
                     if !word.is_empty() {
@@ -212,6 +214,7 @@ impl EventSource for Script {
             Owned::Direction(direction) => Event::Direction(*direction),
             Owned::BlockStart(block) => Event::BlockStart(*block),
             Owned::Run(text, style) => Event::Run { text: text.as_bytes(), style: *style, glue: false },
+            Owned::Glued(text, style) => Event::Run { text: text.as_bytes(), style: *style, glue: true },
             Owned::LineBreak => Event::LineBreak,
             Owned::SoftBreak => Event::SoftBreak,
             Owned::Chapter(title) => Event::Chapter(title),
@@ -1624,4 +1627,46 @@ fn small_capitals_are_runs_of_two_sizes() {
         // "H" 8 px, "ELLO" 4 * 7 px, a space of 8, "W" 8, "ORLD" 28, a space, "end".
         assert_eq!(sized_lines(&pages), ["0: H/0@0 ELLO/-1@8 W/0@44 ORLD/-1@52 end/0@88", "--"], "batch {batch}");
     }
+}
+
+/// A run with `glue` goes on the last word: no space and no line break between the two, each
+/// part in its own face (a superscript a size down and raised, a bold end of a word, small
+/// capitals for part of a word); in version 4 the run started a new word.
+#[test]
+fn glued_runs_go_on_the_word_before() {
+    let settings = LayoutSettings { spacing_level: 0, viewport_width: 300, ..config() };
+    let sup = InlineStyle { size: 80, baseline: Baseline::Super, ..InlineStyle::REGULAR };
+    let caps = InlineStyle { small_caps: true, ..InlineStyle::REGULAR };
+    let events = vec![
+        Owned::BlockStart(Block::PARAGRAPH),
+        Owned::Run("te".into(), InlineStyle::REGULAR),
+        Owned::Glued("2".into(), sup),
+        Owned::Run(" bold".into(), InlineStyle::BOLD),
+        Owned::Glued("er T".into(), InlineStyle::REGULAR),
+        Owned::Glued("he".into(), caps),
+        Owned::BlockEnd,
+    ];
+    for batch in [0, 1] {
+        let pages = paginate_sized(events.clone(), settings.clone(), batch);
+        // "te" 16 px, "2" 7 px a size down, a space, "bold" 32, "er" 16, a space, "T", "HE"
+        // in small capitals a size down.
+        assert_eq!(sized_lines(&pages), ["0: te/0@0 2/-1@16 bold/0@31 er/0@63 T/0@87 HE/-1@95", "--"], "batch {batch}");
+        let words: Vec<_> = pages[0].lines().flat_map(|(line, ..)| line.words.clone()).collect();
+        assert_eq!(words[1].baseline, Baseline::Super);
+        assert!(words.iter().all(|word| word.text == b"2" || word.baseline == Baseline::Normal));
+    }
+    let old = LayoutSettings { typesetting: Typesetting::VERSION_4, ..settings.clone() };
+    assert_eq!(
+        sized_lines(&paginate_sized(events.clone(), old, 0)),
+        ["0: te/0@0 2/-1@24 bold/0@39 er/0@79 T/0@103 HE/-1@119", "--"]
+    );
+    // A joined word that does not fit goes to the next line with the word it goes on.
+    let narrow = LayoutSettings { viewport_width: 40, ..settings };
+    let events = vec![
+        Owned::BlockStart(Block::PARAGRAPH),
+        Owned::Run("ab cd".into(), InlineStyle::REGULAR),
+        Owned::Glued("ef".into(), InlineStyle::BOLD),
+        Owned::BlockEnd,
+    ];
+    assert_eq!(sized_lines(&paginate_sized(events, narrow, 0)), ["0: ab/0@0", "20: cd/0@0 ef/0@16", "--"]);
 }

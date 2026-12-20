@@ -25,8 +25,8 @@ use std::io;
 use std::ops::RangeInclusive;
 
 use paperust_doc::{
-    Align, Block, Direction, Event, EventSource, Image, ImageHandle, InlineStyle, Insets, MAX_RUN_BYTES, Role,
-    SourcePos,
+    Align, Baseline, Block, Direction, Event, EventSource, Image, ImageHandle, InlineStyle, Insets, MAX_RUN_BYTES,
+    Role, SourcePos,
 };
 use paperust_fonts::Style;
 use paperust_hyphen::Hyphenator;
@@ -765,7 +765,8 @@ impl Anchors {
 ///   unlike `PageBreak` it ends no part in the HTML rules.
 /// - `Run`: its words join the open block (a paragraph opens for words outside any block). A
 ///   block that grows past [`MAX_WORDS_PER_BLOCK`] words is laid out as [`LongBlocks`] says.
-///   `glue` is not followed yet: the run starts a new word.
+///   With `glue` ([`crate::Typesetting::joined_runs`]) its first word goes on the last word of
+///   the block, with no space and no line break between them.
 /// - `LineBreak`: lays out the words of the open block and goes on in a fresh piece, as a block
 ///   that reaches [`MAX_WORDS_PER_BLOCK`] words does with [`LongBlocks::Cut`]: no spacing, the
 ///   first line indented.
@@ -827,6 +828,10 @@ pub struct Paginator {
     /// The size of the run in percent of its block's, and whether it is in small capitals.
     run_size: u16,
     run_small_caps: bool,
+    run_baseline: Baseline,
+    /// The first word of the run goes on the last word of the block (a run with `glue` that
+    /// starts with a letter).
+    run_glue: bool,
     run_pos: SourcePos,
     /// The size step of the open block ([`Face::size`]) and its line height in percent of its
     /// font's.
@@ -889,6 +894,8 @@ impl Paginator {
             run_style: Style::Regular,
             run_size: 100,
             run_small_caps: false,
+            run_baseline: Baseline::Normal,
+            run_glue: false,
             run_pos: SourcePos::START,
             block_size: 0,
             line_scale: 100,
@@ -1122,9 +1129,9 @@ impl Paginator {
                 }
                 self.steps.push_back(if restyle { Step::Restyle } else { Step::Open });
             }
-            // `glue` is not followed yet: words of mixed style are two words, as HTML lays
-            // them out today.
-            Event::Run { text, style, glue: _ } => {
+            // With `glue`, the first word goes on the last word of the block
+            // (`Typesetting::joined_runs`).
+            Event::Run { text, style, glue } => {
                 debug_assert!(text.len() <= MAX_RUN_BYTES, "a run of {} bytes", text.len());
                 if self.open.is_none() {
                     self.opening = Block::PARAGRAPH;
@@ -1134,6 +1141,7 @@ impl Paginator {
                 self.run.extend_from_slice(text);
                 self.cursor = 0;
                 self.set_run_style(style);
+                self.run_glue = glue && text.first().is_some_and(|byte| *byte != b' ');
                 self.run_pos = pos;
                 self.steps.push_back(Step::Words);
                 // The words name the chapter that waits for its first line, or the last one.
@@ -1325,14 +1333,14 @@ impl Paginator {
     /// The style of the words of the run that came.
     fn set_run_style(&mut self, style: InlineStyle) {
         self.run_style = font_style(style);
-        (self.run_size, self.run_small_caps) = (style.size, style.small_caps);
+        (self.run_size, self.run_small_caps, self.run_baseline) = (style.size, style.small_caps, style.baseline);
     }
 
     /// The face of the words of the run, in the open block.
     fn run_face(&self, measure: &dyn TextMeasure) -> Face {
         let size =
             if self.run_size == 100 { self.block_size } else { measure.size_step(self.block_size, self.run_size) };
-        Face { style: self.run_style, size, small_caps: self.run_small_caps }
+        Face { style: self.run_style, size, small_caps: self.run_small_caps, baseline: self.run_baseline }
     }
 
     /// Runs the queued steps until the queue is empty or the batch has to stop.
@@ -1385,7 +1393,11 @@ impl Paginator {
                             anchors.note_word(pos);
                         }
                         // The last CJK character split out of it is the last word.
+                        let before = block.len();
                         self.last_word = self.last_word.max(block.add_word_in(word, face, pos));
+                        if std::mem::take(&mut self.run_glue) && start == 0 {
+                            block.join_word(before);
+                        }
                         // A run is at most `MAX_RUN_BYTES` long.
                         self.cursor = u32::try_from(end).unwrap_or(u32::MAX);
                         // `Cut` goes on in a fresh piece; `MovingMark` keeps the block.

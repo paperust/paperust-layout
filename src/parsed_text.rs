@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::ops::RangeInclusive;
 
-use paperust_doc::{Direction, SourcePos};
+use paperust_doc::{Baseline, Direction, SourcePos};
 use paperust_fonts::Style;
 use paperust_hyphen::Hyphenator;
 use paperust_text::bidi::{self, Context, Dir};
@@ -127,7 +127,8 @@ fn bidi_pieces(text: &[u8], level: u8, context: &Context) -> Vec<(usize, usize, 
     pieces
 }
 
-/// How a word is drawn: its style, its size and whether in small capitals.
+/// How a word is drawn: its style, its size, whether in small capitals, and where against the
+/// baseline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Face {
     pub style: Style,
@@ -137,49 +138,91 @@ pub struct Face {
     /// Lowercase letters are drawn as capitals of the next smaller size
     /// ([`crate::measure::SMALL_CAPS_PERCENT`]), as runs of their own.
     pub small_caps: bool,
+    /// Raised or lowered ([`LineWord::baseline`]).
+    pub baseline: Baseline,
 }
 
 impl Face {
     /// A face of `style` at the size of the body text.
     pub const fn new(style: Style) -> Self {
-        Self { style, size: 0, small_caps: false }
+        Self { style, size: 0, small_caps: false, baseline: Baseline::Normal }
     }
 }
 
 #[derive(Debug, Clone)]
 struct Word {
     text: Vec<u8>,
-    style: Style,
     /// The position of the word in the source ([`ParsedText::add_word`]), kept as its two
     /// fields so that a word takes no more room than without it. The pieces of a word split at
     /// a line end, or because it is wider than the line, keep the position of the word.
     spine: u16,
     byte: u32,
-    /// [`HYPHEN_AFTER`], [`GLUED`], [`SMALL_CAPS`] and the size step in the high four bits, in
-    /// one byte so that a word takes no more room.
-    flags: u8,
+    /// [`HYPHEN_AFTER`], [`GLUED`], [`SMALL_CAPS`], [`JOINED`], the size step in four bits
+    /// ([`SIZE_SHIFT`]), the style in two ([`STYLE_SHIFT`]) and the baseline in two
+    /// ([`BASELINE_SHIFT`]), in two bytes so that a word takes no more room (32 bytes).
+    flags: u16,
 }
 
 /// The first piece of a word split at a line end, shown with a hyphen after it; the rest of the
 /// word is the next word, so an interrupted layout joins the two again.
-const HYPHEN_AFTER: u8 = 1;
+const HYPHEN_AFTER: u16 = 1;
 /// A piece of a word split at a break opportunity inside it ([`Typesetting::cjk_breaks`]): no
 /// space before it, but a line may start with it.
-const GLUED: u8 = 2;
+const GLUED: u16 = 2;
 /// The word is in small capitals ([`Face::small_caps`]).
-const SMALL_CAPS: u8 = 4;
-/// The size step of the word, a signed number in the high four bits of its flags.
-const SIZE_SHIFT: u8 = 4;
+const SMALL_CAPS: u16 = 4;
+/// The word goes on the word before it, cut from it by markup only (a run with `glue`,
+/// [`Typesetting::joined_runs`]): no space before it and no line break, as one word.
+const JOINED: u16 = 8;
+/// The size step of the word, a signed number in four bits of its flags.
+const SIZE_SHIFT: u16 = 4;
+/// The style of the word, in two bits of its flags.
+const STYLE_SHIFT: u16 = 8;
+/// The baseline of the word, in two bits of its flags.
+const BASELINE_SHIFT: u16 = 10;
 
 impl Word {
     fn new(text: Vec<u8>, face: Face, pos: SourcePos) -> Self {
-        let size = (face.size.clamp(-8, 7) as u8) << SIZE_SHIFT;
-        let flags = size | if face.small_caps { SMALL_CAPS } else { 0 };
-        Self { text, style: face.style, spine: pos.spine, byte: pos.byte, flags }
+        let size = u16::from(face.size.clamp(-8, 7) as u8 & 0xF) << SIZE_SHIFT;
+        let style = match face.style {
+            Style::Regular => 0,
+            Style::Bold => 1,
+            Style::Italic => 2,
+            Style::BoldItalic => 3,
+        } << STYLE_SHIFT;
+        let baseline = match face.baseline {
+            Baseline::Normal => 0,
+            Baseline::Super => 1,
+            Baseline::Sub => 2,
+        } << BASELINE_SHIFT;
+        let flags = size | style | baseline | if face.small_caps { SMALL_CAPS } else { 0 };
+        Self { text, spine: pos.spine, byte: pos.byte, flags }
     }
 
     fn face(&self) -> Face {
-        Face { style: self.style, size: (self.flags as i8) >> SIZE_SHIFT, small_caps: self.flags & SMALL_CAPS != 0 }
+        let style = match (self.flags >> STYLE_SHIFT) & 3 {
+            0 => Style::Regular,
+            1 => Style::Bold,
+            2 => Style::Italic,
+            _ => Style::BoldItalic,
+        };
+        let baseline = match (self.flags >> BASELINE_SHIFT) & 3 {
+            1 => Baseline::Super,
+            2 => Baseline::Sub,
+            _ => Baseline::Normal,
+        };
+        // The four bits of the size, sign-extended.
+        let size = (((self.flags >> SIZE_SHIFT) as u8) << 4) as i8 >> 4;
+        Face { style, size, small_caps: self.flags & SMALL_CAPS != 0, baseline }
+    }
+
+    fn joined(&self) -> bool {
+        self.flags & JOINED != 0
+    }
+
+    /// No space before the word: glued or joined.
+    fn tight(&self) -> bool {
+        self.flags & (GLUED | JOINED) != 0
     }
 
     fn hyphen_after(&self) -> bool {
@@ -382,6 +425,19 @@ impl ParsedText {
     /// Returns the position of the last of them, `pos` for a word without them.
     pub fn add_word(&mut self, word: Vec<u8>, style: Style, pos: SourcePos) -> SourcePos {
         self.add_word_in(word, Face::new(style), pos)
+    }
+
+    /// Joins the word at `index` (from the start of the block, as [`Self::len`] counted before
+    /// it was added) to the word before it, which a run with `glue` continues: no space between
+    /// them, no line break, as one word. Nothing for the first word of the block, nor without
+    /// [`Typesetting::joined_runs`].
+    pub fn join_word(&mut self, index: usize) {
+        if index == 0 || !self.typesetting.joined_runs {
+            return;
+        }
+        if let Some(word) = self.words.get_mut(index) {
+            word.flags |= JOINED;
+        }
     }
 
     /// [`Self::add_word`] in a face of any size, in small capitals or not.
@@ -751,10 +807,26 @@ impl ParsedText {
                 return None;
             }
             let word_width = i32::from(widths[index]);
-            let gap = if self.words[index].glued() { 0 } else { space_width };
+            let gap = if self.words[index].tight() { 0 } else { space_width };
             let before = if count == 0 { 0 } else { gap };
+            let overflows = line_width + before + word_width > page_width && line_width - indent > 0;
+            // A joined word goes to the next line with the words it joins, unless they start
+            // the line: then it breaks there, as a word wider than the line does.
+            let line_start = breaks.last().copied().unwrap_or(0);
+            let mut chain = index;
+            while chain > line_start && self.words[chain].joined() {
+                chain -= 1;
+            }
+            if overflows && chain < index && chain > line_start {
+                breaks.push(chain);
+                indent = 0;
+                line_width = widths[chain..=index].iter().map(|width| i32::from(*width)).sum();
+                count = index - chain + 1;
+                index += 1;
+                continue;
+            }
             // A line with a word in it.
-            if line_width + before + word_width > page_width && line_width - indent > 0 {
+            if overflows {
                 let remaining = page_width - line_width - gap;
                 indent = 0;
                 if remaining > 0 && self.try_split_word_for_line_end(context, remaining, index, widths, level, contexts)
@@ -848,9 +920,11 @@ impl ParsedText {
     fn line_gaps(&self, line: &LineSpan, lines: &Lines, width_sum: i32, rtl: bool) -> LineGaps {
         let words = self.words.iter().take(line.count);
         let attaches: Vec<bool> = words.clone().map(|word| is_attaching_punctuation(&word.text)).collect();
-        let glued: Vec<bool> = words.map(Word::glued).collect();
-        let stretch = (1..line.count).filter(|index| !attaches[*index]).count() as i32;
-        let spaces = (1..line.count).filter(|index| !attaches[*index] && !glued[*index]).count() as i32;
+        let glued: Vec<bool> = words.clone().map(Word::glued).collect();
+        let joined: Vec<bool> = words.map(Word::joined).collect();
+        let stretch = (1..line.count).filter(|index| !attaches[*index] && !joined[*index]).count() as i32;
+        let spaces =
+            (1..line.count).filter(|index| !attaches[*index] && !glued[*index] && !joined[*index]).count() as i32;
         let spare_space = lines.page_width - line.indent - width_sum;
         let justified = self.style == BlockStyle::Justified && !line.last && stretch >= 1;
         let spacing = if justified { spare_space / stretch } else { lines.space_width };
@@ -859,8 +933,9 @@ impl ParsedText {
         let mut gaps_before = 0;
         let mut gaps = Vec::with_capacity(line.count);
         for index in 1..line.count {
-            // No gap before attaching punctuation, nor before a glued piece unless justified.
-            gaps.push(if attaches[index] || (glued[index] && !justified) {
+            // No gap before attaching punctuation or a joined word, nor before a glued piece
+            // unless justified.
+            gaps.push(if attaches[index] || joined[index] || (glued[index] && !justified) {
                 0
             } else {
                 gaps_before += 1;
@@ -995,7 +1070,7 @@ impl ParsedText {
         for (at, piece) in pieces.iter().enumerate() {
             if at > 0 && pieces[at - 1].0 != piece.0 {
                 let index = piece.0;
-                let gap_level = if self.words[index].glued() {
+                let gap_level = if self.words[index].tight() {
                     pieces[at - 1].3.min(piece.3)
                 } else {
                     let (left, right) = (contexts[index].before, contexts[index - 1].after);
@@ -1211,10 +1286,10 @@ fn push_shown(
     rtl: bool,
     page_width: i32,
 ) {
-    let style = face.style;
+    let (style, baseline) = (face.style, face.baseline);
     if !face.small_caps || rtl {
         let x = x.clamp(0, page_width) as u16;
-        words.push(LineWord { text, x, style, rtl, size: face.size });
+        words.push(LineWord { text, x, style, rtl, size: face.size, baseline });
         return;
     }
     let smaller = measure.size_step(face.size, SMALL_CAPS_PERCENT);
@@ -1222,7 +1297,7 @@ fn push_shown(
     small_caps_runs(&text, |run, lower| {
         let size = if lower { smaller } else { face.size };
         let left = x.clamp(0, page_width) as u16;
-        words.push(LineWord { text: run.to_vec(), x: left, style, rtl: false, size });
+        words.push(LineWord { text: run.to_vec(), x: left, style, rtl: false, size, baseline });
         x += sized(measure, size).text_width(run, style);
     });
 }
@@ -1230,6 +1305,23 @@ fn push_shown(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A word keeps its face, flags and position in 32 bytes.
+    #[test]
+    fn words_keep_their_faces_in_32_bytes() {
+        assert_eq!(std::mem::size_of::<Word>(), 32);
+        for style in [Style::Regular, Style::Bold, Style::Italic, Style::BoldItalic] {
+            for size in -8..=7 {
+                for baseline in [Baseline::Normal, Baseline::Super, Baseline::Sub] {
+                    let face = Face { style, size, small_caps: size % 2 == 0, baseline };
+                    let mut word = Word::new(b"w".to_vec(), face, SourcePos::new(1, 2));
+                    word.flags |= JOINED | HYPHEN_AFTER;
+                    assert_eq!(word.face(), face);
+                    assert!(word.joined() && word.hyphen_after() && !word.glued());
+                }
+            }
+        }
+    }
 
     /// Shaped widths can shrink as a piece grows: "سلا" is narrower than "سل". The search then
     /// tries every candidate, as C++ does, instead of stopping where the bound first fails.
