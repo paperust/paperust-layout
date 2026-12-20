@@ -29,8 +29,8 @@ pub struct LineWord {
     /// body text, 1 the next larger size of the font, -1 the next smaller. The words of a line
     /// share a baseline, below the top of the line by the largest ascender among their sizes.
     pub size: i8,
-    /// Raised (a superscript) or lowered (a subscript) from the baseline of the line, by a
-    /// part of the ascender of its size that the renderer chooses.
+    /// Raised (a superscript) or lowered (a subscript) from the baseline of the line
+    /// ([`LineWord::raise`]).
     pub baseline: Baseline,
 }
 
@@ -38,6 +38,18 @@ impl LineWord {
     /// A word drawn left to right at the size of the body text.
     pub fn new(text: Vec<u8>, x: u16, style: Style) -> Self {
         Self { text, x, style, rtl: false, size: 0, baseline: Baseline::Normal }
+    }
+
+    /// How far a word on `baseline` is drawn above the baseline of the line (below for less
+    /// than 0), with `ascender` the ascender of its size: a superscript by half of it, a
+    /// subscript down by a quarter. The line keeps its height, so a raised word may reach into
+    /// the spacing above it.
+    pub fn raise(baseline: Baseline, ascender: i32) -> i32 {
+        match baseline {
+            Baseline::Normal => 0,
+            Baseline::Super => ascender / 2,
+            Baseline::Sub => -ascender / 4,
+        }
     }
 }
 
@@ -112,6 +124,13 @@ impl Page {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn superscripts_rise_and_subscripts_fall() {
+        assert_eq!(LineWord::raise(Baseline::Normal, 20), 0);
+        assert_eq!(LineWord::raise(Baseline::Super, 20), 10);
+        assert_eq!(LineWord::raise(Baseline::Sub, 20), -5);
+    }
 
     #[test]
     fn a_word_shows_rtl_and_size_only_when_set() {
