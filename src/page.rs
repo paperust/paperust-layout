@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use paperust_doc::{Baseline, SourcePos};
+use paperust_doc::{Baseline, NoteId, SourcePos};
 use paperust_fonts::Style;
 
 /// Alignment of the lines of a block.
@@ -74,10 +74,41 @@ impl fmt::Debug for LineWord {
 }
 
 /// One line of text.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TextLine {
     pub words: Vec<LineWord>,
     pub style: BlockStyle,
+    /// The words of the line that are references to notes ([`paperust_doc::Event::NoteRef`]),
+    /// in the order of the words.
+    pub notes: Vec<LineNote>,
+}
+
+impl TextLine {
+    /// A line of these words, without notes.
+    pub fn new(words: Vec<LineWord>, style: BlockStyle) -> Self {
+        Self { words, style, notes: Vec::new() }
+    }
+}
+
+impl fmt::Debug for TextLine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // As derived, with `notes` shown only when there are any, so that the debug form of the
+        // pages without them, which tests hash into digests, is that of before the field.
+        let mut line = f.debug_struct("TextLine");
+        line.field("words", &self.words).field("style", &self.style);
+        if !self.notes.is_empty() {
+            line.field("notes", &self.notes);
+        }
+        line.finish()
+    }
+}
+
+/// A word of a line that refers to a note: the index of the word in [`TextLine::words`] (of a
+/// word drawn in pieces, the last piece) and the note.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineNote {
+    pub word: u16,
+    pub note: NoteId,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

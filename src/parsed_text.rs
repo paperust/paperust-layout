@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::ops::RangeInclusive;
 
-use paperust_doc::{Baseline, Direction, SourcePos};
+use paperust_doc::{Baseline, Direction, NoteId, SourcePos};
 use paperust_fonts::Style;
 use paperust_hyphen::Hyphenator;
 use paperust_text::bidi::{self, Context, Dir};
@@ -11,7 +11,7 @@ use paperust_text::{Codepoints, Scripts, linebreak};
 
 use crate::config::Typesetting;
 use crate::measure::{SMALL_CAPS_PERCENT, TextMeasure, indent_text, sized, small_caps_runs};
-use crate::page::{BlockStyle, LineWord, TextLine};
+use crate::page::{BlockStyle, LineNote, LineWord, TextLine};
 
 /// Upper bound on the words laid out in one pass. A longer block is laid out in windows of this
 /// size, so the working memory stays bounded for pathological "paragraphs" such as source files.
@@ -157,7 +157,7 @@ struct Word {
     /// a line end, or because it is wider than the line, keep the position of the word.
     spine: u16,
     byte: u32,
-    /// [`HYPHEN_AFTER`], [`GLUED`], [`SMALL_CAPS`], [`JOINED`], the size step in four bits
+    /// [`HYPHEN_AFTER`], [`GLUED`], [`SMALL_CAPS`], [`JOINED`], [`NOTE`], the size step in four bits
     /// ([`SIZE_SHIFT`]), the style in two ([`STYLE_SHIFT`]) and the baseline in two
     /// ([`BASELINE_SHIFT`]), in two bytes so that a word takes no more room (32 bytes).
     flags: u16,
@@ -180,6 +180,9 @@ const SIZE_SHIFT: u16 = 4;
 const STYLE_SHIFT: u16 = 8;
 /// The baseline of the word, in two bits of its flags.
 const BASELINE_SHIFT: u16 = 10;
+/// The word is a reference to a note ([`ParsedText::mark_note`]): of a word split into pieces,
+/// the last piece.
+const NOTE: u16 = 1 << 12;
 
 impl Word {
     fn new(text: Vec<u8>, face: Face, pos: SourcePos) -> Self {
@@ -235,6 +238,16 @@ impl Word {
 
     fn glued(&self) -> bool {
         self.flags & GLUED != 0
+    }
+
+    fn is_note(&self) -> bool {
+        self.flags & NOTE != 0
+    }
+
+    /// Hands the mark of a note on to `last`, the last piece of the word split from it.
+    fn pass_note(&mut self, last: &mut Word) {
+        last.flags |= self.flags & NOTE;
+        self.flags &= !NOTE;
     }
 
     fn pos(&self) -> SourcePos {
@@ -339,6 +352,9 @@ pub struct ParsedText {
     final_window: bool,
     /// The size step of the block ([`Face::size`]): its spaces and its indent are of that size.
     size: i8,
+    /// The notes of the words marked [`NOTE`], by the position of the word, in the order of the
+    /// words ([`Self::mark_note`]).
+    notes: Vec<(SourcePos, NoteId)>,
 }
 
 impl ParsedText {
@@ -359,6 +375,7 @@ impl ParsedText {
             lines_out: false,
             final_window: true,
             size: 0,
+            notes: Vec::new(),
         }
     }
 
@@ -413,6 +430,25 @@ impl ParsedText {
 
     pub fn is_empty(&self) -> bool {
         self.words.is_empty()
+    }
+
+    /// Marks the last word as a reference to the note `note`, which its line carries
+    /// ([`TextLine::notes`]); a word marked before keeps the last note. False without a word.
+    pub fn mark_note(&mut self, note: NoteId) -> bool {
+        let Some(word) = self.words.back_mut() else { return false };
+        let pos = word.pos();
+        if word.is_note() {
+            self.notes.retain(|(at, _)| *at != pos);
+        }
+        word.flags |= NOTE;
+        self.notes.push((pos, note));
+        true
+    }
+
+    /// The note of the word at `pos` marked [`NOTE`], taken out of the notes.
+    fn take_note(&mut self, pos: SourcePos) -> Option<NoteId> {
+        let index = self.notes.iter().position(|(at, _)| *at == pos)?;
+        Some(self.notes.remove(index).1)
     }
 
     /// Frees the memory of the word queue while it is empty, as between batches.
@@ -605,6 +641,7 @@ impl ParsedText {
             if index + 1 < self.words.len() && (self.words[index].hyphen_after() || marked(&self.words[index])) {
                 let Some(next) = self.words.remove(index + 1) else { break };
                 let word = &mut self.words[index];
+                word.flags |= next.flags & NOTE;
                 if !word.hyphen_after() {
                     word.text.truncate(word.text.len() - SOFT_HYPHEN.len());
                 }
@@ -713,6 +750,7 @@ impl ParsedText {
             window.size = self.size;
             window.level = self.level.or_else(|| self.typesetting.bidi.then(|| self.paragraph_level()));
             window.words = std::mem::replace(&mut self.words, rest);
+            window.notes = std::mem::take(&mut self.notes);
 
             // Only the final window honours `include_last_line`; earlier windows must emit their
             // last line, or a line in the middle of the paragraph would be dropped.
@@ -727,6 +765,7 @@ impl ParsedText {
             self.indent = window.indent;
             self.lines_out = window.lines_out;
             self.level = window.level;
+            self.notes = std::mem::take(&mut window.notes);
 
             // Take back the words the window did not consume: an abort, or a deferred last line.
             while let Some(word) = window.words.pop_back() {
@@ -904,7 +943,8 @@ impl ParsedText {
             contexts[index] = prefix_context;
             contexts.insert(index + 1, suffix_context);
         }
-        let suffix = self.words[index].piece(suffix);
+        let mut suffix = self.words[index].piece(suffix);
+        self.words[index].pass_note(&mut suffix);
         // The hyphen is a flag, not text, so an interrupted layout can join the pieces again.
         self.words[index].text = prefix;
         self.words[index].set_hyphen_after(info.inserts_hyphen);
@@ -991,6 +1031,8 @@ impl ParsedText {
         let info = self.line_info(&words_of_line, line.last);
 
         let mut words = Vec::with_capacity(word_count);
+        // The words marked as references, by the index of their last piece shown.
+        let mut marked = Vec::new();
         if self.rtl {
             let mut x = page_width - indent;
             if style == BlockStyle::Center {
@@ -998,8 +1040,9 @@ impl ParsedText {
             }
             for (index, word) in words_of_line.into_iter().enumerate() {
                 x = (x - i32::from(line_widths[index])).max(0);
-                let face = word.face();
+                let (face, note) = (word.face(), word.is_note().then(|| word.pos()));
                 push_shown(&mut words, measure, word.into_shown(), x, face, false, page_width);
+                marked.extend(note.map(|pos| (words.len() - 1, pos)));
                 x -= gap_after(index);
             }
         } else {
@@ -1010,13 +1053,24 @@ impl ParsedText {
                     BlockStyle::Justified | BlockStyle::Left => 0,
                 };
             for (index, word) in words_of_line.into_iter().enumerate() {
-                let face = word.face();
+                let (face, note) = (word.face(), word.is_note().then(|| word.pos()));
                 push_shown(&mut words, measure, word.into_shown(), x, face, false, page_width);
+                marked.extend(note.map(|pos| (words.len() - 1, pos)));
                 x += i32::from(line_widths[index]) + gap_after(index);
             }
         }
 
-        process_line(TextLine { words, style }, info);
+        let notes = self.line_notes(marked);
+        process_line(TextLine { words, style, notes }, info);
+    }
+
+    /// The notes of the words `marked` on a line: the index of the word shown last of each, and
+    /// its position.
+    fn line_notes(&mut self, marked: Vec<(usize, SourcePos)>) -> Vec<LineNote> {
+        marked
+            .into_iter()
+            .filter_map(|(word, pos)| Some(LineNote { word: u16::try_from(word).ok()?, note: self.take_note(pos)? }))
+            .collect()
     }
 
     /// [`Self::extract_line`] with bidi: each word in its pieces of one level, measured again
@@ -1115,6 +1169,7 @@ impl ParsedText {
         let words_of_line: Vec<Word> = self.words.drain(..word_count).collect();
         let info = self.line_info(&words_of_line, line.last);
         let mut words = Vec::with_capacity(pieces.len());
+        let mut marked = Vec::new();
         for (at, &(index, start, end, piece_level, _)) in pieces.iter().enumerate() {
             let word = &words_of_line[index];
             let mut text = word.text[start..end].to_vec();
@@ -1124,8 +1179,12 @@ impl ParsedText {
             }
             let x = placed[at].1.clamp(0, page_width);
             push_shown(&mut words, measure, text, x, word.face(), piece_level % 2 == 1, page_width);
+            if last_piece && word.is_note() {
+                marked.push((words.len() - 1, word.pos()));
+            }
         }
-        process_line(TextLine { words, style }, info);
+        let notes = self.line_notes(marked);
+        process_line(TextLine { words, style, notes }, info);
     }
 
     /// Splits words wider than the page into pieces that fit: at their soft hyphens if they have
@@ -1247,7 +1306,10 @@ impl ParsedText {
                 self.words[index].text = first;
             }
             for (offset, text) in fragments.enumerate() {
-                let piece = self.words[index].piece(text);
+                let mut piece = self.words[index].piece(text);
+                if offset + 2 == count {
+                    self.words[index].pass_note(&mut piece);
+                }
                 self.words.insert(index + 1 + offset, piece);
             }
             index += count;

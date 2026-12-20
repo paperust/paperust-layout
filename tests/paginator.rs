@@ -4,12 +4,12 @@ use std::io;
 
 use paperust_doc::{
     Align, Baseline, Block, Direction, Event, EventSource, Image, ImageHandle, InlineStyle, Insets, Located,
-    MAX_RUN_BYTES, Progress, Role, SourcePos,
+    MAX_RUN_BYTES, NoteEvents, NoteId, Progress, Role, SourcePos,
 };
 use paperust_fonts::Style;
 use paperust_layout::{
-    BlockStyle, ContentParser, LayoutSettings, LongBlocks, MAX_SECTIONS, Page, PageElement, Paginated, Section,
-    TextMeasure, Typesetting,
+    BlockStyle, ContentParser, LayoutSettings, LineNote, LongBlocks, MAX_NOTES_PER_BATCH, MAX_SECTIONS, Page,
+    PageElement, Paginated, Section, TextMeasure, Typesetting,
 };
 
 /// Every character 8 pixels wide, lines 20 pixels apart.
@@ -55,6 +55,9 @@ enum Owned {
     BlockEnd,
     SpaceBelow(u16),
     Anchor(&'static str),
+    NoteRef(u16, &'static str),
+    NoteStart(&'static str),
+    NoteEnd,
     /// Not an event: the events after it are in the file `spine` of the book.
     Spine(u16),
 }
@@ -228,6 +231,9 @@ impl EventSource for Script {
             Owned::BlockEnd => Event::BlockEnd,
             Owned::SpaceBelow(bottom) => Event::SpaceBelow(*bottom),
             Owned::Anchor(id) => Event::Anchor(id),
+            Owned::NoteRef(spine, id) => Event::NoteRef { spine: *spine, id },
+            Owned::NoteStart(id) => Event::NoteStart(id),
+            Owned::NoteEnd => Event::NoteEnd,
             Owned::Spine(_) => unreachable!("skipped above"),
         };
         Ok(Some(Located { pos, event }))
@@ -1669,4 +1675,156 @@ fn glued_runs_go_on_the_word_before() {
         Owned::BlockEnd,
     ];
     assert_eq!(sized_lines(&paginate_sized(events, narrow, 0)), ["0: ab/0@0", "20: cd/0@0 ef/0@16", "--"]);
+}
+
+/// A book whose paragraphs refer to notes: some at the end of a word cut by markup, some in a
+/// word that hyphenation splits, the notes' bodies in the flow between them.
+fn noted_book(bodies: bool) -> Vec<Owned> {
+    let mut events = vec![Owned::Language("en")];
+    for paragraph in 0..40u32 {
+        events.push(Owned::BlockStart(Block::PARAGRAPH));
+        events
+            .push(Owned::Run(" lorem ipsum dolor sit amet, ".repeat(paragraph as usize % 5 + 1), InlineStyle::REGULAR));
+        let raised = InlineStyle { baseline: Baseline::Super, ..InlineStyle::REGULAR };
+        let id: &'static str = Box::leak(format!("n{paragraph}").into_boxed_str());
+        if paragraph % 3 == 0 {
+            events.push(Owned::Run("word".into(), InlineStyle::REGULAR));
+            events.push(Owned::Glued(format!("{paragraph}"), raised));
+        } else {
+            events.push(Owned::Run("incomprehensibilities".into(), InlineStyle::ITALIC));
+        }
+        events.push(Owned::NoteRef(0, id));
+        events.push(Owned::Run(" and more words after the reference".into(), InlineStyle::REGULAR));
+        events.push(Owned::BlockEnd);
+        if bodies {
+            events.push(Owned::NoteStart(id));
+            if paragraph % 2 == 0 {
+                events.extend(paragraph_events(&format!("The note {paragraph} with words of its own")));
+                events.push(Owned::PageBreak);
+                events.push(Owned::ChapterStart);
+            }
+            events.push(Owned::NoteEnd);
+        }
+    }
+    events
+}
+
+fn paragraph_events(text: &str) -> Vec<Owned> {
+    paragraph(text)
+}
+
+/// The notes of the pages: the text of each word that refers to one, its page and its note.
+fn notes_of(pages: &[Page]) -> Vec<(String, usize, NoteId)> {
+    let mut out = Vec::new();
+    for (index, page) in pages.iter().enumerate() {
+        for (line, ..) in page.lines() {
+            for LineNote { word, note } in &line.notes {
+                out.push((String::from_utf8_lossy(&line.words[usize::from(*word)].text).into_owned(), index, *note));
+            }
+        }
+    }
+    out
+}
+
+/// The pages without their notes.
+fn without_notes(mut pages: Vec<Page>) -> Vec<Page> {
+    for page in &mut pages {
+        for element in &mut page.elements {
+            if let PageElement::Line { line, .. } = element {
+                line.notes.clear();
+            }
+        }
+    }
+    pages
+}
+
+/// A reference marks the last word before it, in any batches, whether hyphenation splits it
+/// (the last piece carries it) or it was cut by markup; the bodies of notes are left out, so the
+/// pages are those of the book without them.
+#[test]
+fn references_mark_their_word_and_note_bodies_are_left_out() {
+    let mut config = config();
+    config.viewport_width = 200;
+    let pages = paginate(noted_book(true), config.clone(), 0);
+    let notes = notes_of(&pages);
+    assert_eq!(notes.len(), 40, "every reference marks a word: {notes:?}");
+    for (index, (text, _, note)) in notes.iter().enumerate() {
+        assert_eq!(*note, NoteId::new(0, &format!("n{index}")));
+        if index % 3 == 0 {
+            assert_eq!(*text, index.to_string());
+        } else {
+            assert!("incomprehensibilities".ends_with(text.as_str()), "{text}");
+        }
+    }
+    assert!(notes.iter().any(|(text, ..)| text.len() < "incomprehensibilities".len()), "a split word");
+    for batch in [1, 2, 5] {
+        assert_eq!(paginate(noted_book(true), config.clone(), batch), pages, "batches of {batch}");
+    }
+    let plain = paginate(noted_book(false), config.clone(), 0);
+    assert_eq!(notes_of(&plain), notes);
+    // The bodies place nothing; the pages are those without the notes but for the marks (and
+    // the starts, as every event of a script takes a byte).
+    let unmarked: Vec<Owned> =
+        noted_book(false).into_iter().filter(|event| !matches!(event, Owned::NoteRef(..))).collect();
+    let elements = |pages: Vec<Page>| pages.into_iter().map(|page| page.elements).collect::<Vec<_>>();
+    assert_eq!(elements(without_notes(plain)), elements(paginate(unmarked, config, 0)));
+}
+
+/// A reference after a block's words were laid out, or before any word, marks nothing.
+#[test]
+fn a_reference_without_a_word_marks_nothing() {
+    let events = vec![
+        Owned::NoteRef(0, "a"),
+        Owned::BlockStart(Block::PARAGRAPH),
+        Owned::NoteRef(0, "b"),
+        Owned::Run("one two".into(), InlineStyle::REGULAR),
+        Owned::NoteRef(0, "c"),
+        Owned::NoteRef(0, "d"),
+        Owned::BlockEnd,
+        Owned::NoteRef(0, "e"),
+    ];
+    let pages = paginate(events, config(), 0);
+    let notes = notes_of(&pages);
+    assert_eq!(notes, [("two".to_string(), 0, NoteId::new(0, "d"))], "the last reference of a word holds");
+}
+
+/// The index of the notes: each body with the position of its start, a batch at a time, a batch
+/// ending once it holds as many as one takes.
+#[test]
+fn the_notes_found_are_kept_for_an_index() {
+    let mut events = paragraph("text");
+    for note in 0..150 {
+        let id: &'static str = Box::leak(format!("n{note}").into_boxed_str());
+        events.extend([Owned::NoteStart(id), Owned::NoteStart("inner"), Owned::NoteEnd, Owned::NoteEnd]);
+    }
+    let (_, at) = positions(&events);
+    let mut parser = Paginated::new(Script::new(events), config()).with_note_index();
+    let (mut found, mut batches) = (Vec::new(), 0);
+    while parser.has_more_content() {
+        assert!(parser.parse_pages(&Monospace, &mut |_| {}, 0, &mut || false));
+        let taken = parser.take_notes();
+        assert!(taken.len() <= MAX_NOTES_PER_BATCH);
+        found.extend(taken);
+        batches += 1;
+    }
+    assert_eq!(batches, 3, "150 notes in batches of 64");
+    assert_eq!(found.len(), 150, "nested bodies are not notes of the book");
+    for (note, (id, pos)) in found.iter().enumerate() {
+        assert_eq!(*id, NoteId::new(0, &format!("n{note}")));
+        assert_eq!(*pos, at[3 + 4 * note]);
+    }
+    // Without the index nothing is kept and the batches do not end for the notes.
+    let mut plain = Paginated::new(Script::new(paragraph("text")), config());
+    assert!(plain.parse_pages(&Monospace, &mut |_| {}, 0, &mut || false));
+    assert!(plain.take_notes().is_empty());
+}
+
+/// The events of one note, laid out alone.
+#[test]
+fn a_note_is_laid_out_alone() {
+    let note = NoteEvents::new(Script::new(noted_book(true)), NoteId::new(0, "n4"));
+    let mut parser = Paginated::new(note, config());
+    let mut pages = Vec::new();
+    assert!(parser.parse_pages(&Monospace, &mut |page| pages.push(page), 0, &mut || false));
+    assert_eq!(lines(&pages), ["0: The note 4 with", "20: words of its own", "--"]);
 }
