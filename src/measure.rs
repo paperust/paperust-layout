@@ -57,7 +57,8 @@ pub(crate) fn small_caps_runs(text: &[u8], mut f: impl FnMut(&[u8], bool)) {
         let is_lower = if is_combining_mark(cp) {
             lower.unwrap_or(false)
         } else {
-            ch.is_lowercase() && !ch.to_uppercase().eq(std::iter::once(ch))
+            // A letter with a capital of its own: one table, not two.
+            !ch.to_uppercase().eq(std::iter::once(ch))
         };
         if let Some(was) = lower
             && was != is_lower

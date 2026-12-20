@@ -91,10 +91,16 @@ pub struct Typesetting {
     pub cjk_breaks: bool,
     /// Version 5: headings at larger sizes of the font ([`HEADING_SIZES`]): a heading block
     /// (`Role::Heading`) without a size of its own ([`paperust_doc::Block::size`]) is drawn at
-    /// the size of the font nearest to that of its level, its lines as tall as that size's.
+    /// the size of the font nearest to that of its level (up to two sizes up, limited by the
+    /// largest size of the font), its lines as tall as that size's.
     /// Off, at the size of the body text, as in version 4. A font of one size draws every
     /// heading at that size either way.
     pub heading_sizes: bool,
+    /// Version 5: a run with `glue` goes on the word of the run before, cut from it by markup
+    /// only (`note<sup>12</sup>`, `<span>T</span>he`, `<b>bold</b>er`): no space between the
+    /// two, no line break, as one word, each part in its own face. Off, the run starts a new
+    /// word, as in version 4.
+    pub joined_runs: bool,
 }
 
 /// The size of a heading of each level from 1 to 6 in percent of the body text, with
@@ -137,11 +143,12 @@ impl Typesetting {
         bidi: true,
         cjk_breaks: true,
         heading_sizes: true,
+        joined_runs: true,
     };
 
-    /// The rules of version 4, without that of version 5: the pages of version 4, kept for the
+    /// The rules of version 4, without those of version 5: the pages of version 4, kept for the
     /// tests that show what version 5 changed.
-    pub const VERSION_4: Self = Self { heading_sizes: false, ..Self::VERSION_5 };
+    pub const VERSION_4: Self = Self { heading_sizes: false, joined_runs: false, ..Self::VERSION_5 };
 
     /// The rules of version 3, without those of versions 4 and 5: the pages of version 3, kept
     /// for the tests that show what version 4 changed.
@@ -168,6 +175,7 @@ impl Typesetting {
             bidi,
             cjk_breaks,
             heading_sizes,
+            joined_runs,
         } = *self;
         u32::from(hyphen_flag)
             | u32::from(spread_leftover) << 1
@@ -180,6 +188,7 @@ impl Typesetting {
             | u32::from(bidi) << 8
             | u32::from(cjk_breaks) << 9
             | u32::from(heading_sizes) << 10
+            | u32::from(joined_runs) << 11
     }
 
     /// How the glyphs of a word are spaced when it is measured and drawn.

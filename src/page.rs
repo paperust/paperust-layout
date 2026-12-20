@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use paperust_doc::SourcePos;
+use paperust_doc::{Baseline, SourcePos};
 use paperust_fonts::Style;
 
 /// Alignment of the lines of a block.
@@ -29,19 +29,23 @@ pub struct LineWord {
     /// body text, 1 the next larger size of the font, -1 the next smaller. The words of a line
     /// share a baseline, below the top of the line by the largest ascender among their sizes.
     pub size: i8,
+    /// Raised (a superscript) or lowered (a subscript) from the baseline of the line, by a
+    /// part of the ascender of its size that the renderer chooses.
+    pub baseline: Baseline,
 }
 
 impl LineWord {
     /// A word drawn left to right at the size of the body text.
     pub fn new(text: Vec<u8>, x: u16, style: Style) -> Self {
-        Self { text, x, style, rtl: false, size: 0 }
+        Self { text, x, style, rtl: false, size: 0, baseline: Baseline::Normal }
     }
 }
 
-/// As derived, with `rtl` and `size` shown only when they are set, so that the debug form of
-/// the pages that have neither, which tests hash into digests, is that of before the fields.
 impl fmt::Debug for LineWord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // As derived, with `rtl`, `size` and `baseline` shown only when they are set, so that
+        // the debug form of the pages without them, which tests hash into digests, is that of
+        // before the fields.
         let mut word = f.debug_struct("LineWord");
         word.field("text", &self.text).field("x", &self.x).field("style", &self.style);
         if self.rtl {
@@ -49,6 +53,9 @@ impl fmt::Debug for LineWord {
         }
         if self.size != 0 {
             word.field("size", &self.size);
+        }
+        if self.baseline != Baseline::Normal {
+            word.field("baseline", &self.baseline);
         }
         word.finish()
     }
