@@ -2065,7 +2065,7 @@ fn a_table_is_laid_out_as_rows_of_framed_cells() {
         framed_lines(&pages),
         ["0,0: before", "5,43: a", "38,43: bb", "5,68: ccc", "38,68: d", "0,115: after", "--"]
     );
-    let cell = |x, y, width| PageCell { x, y, width, height: 26, open_top: false };
+    let cell = |x, y, width| PageCell { x, y, width, height: 26, open_top: false, open_bottom: false };
     assert_eq!(pages[0].cells, [cell(0, 40, 34), cell(33, 40, 26), cell(0, 65, 34), cell(33, 65, 26)]);
     assert!(pages[0].repeats.is_empty());
     // The pages do not depend on the batches.
@@ -2113,23 +2113,39 @@ fn a_cell_spans_columns_and_rows() {
     events.extend([Owned::RowEnd, Owned::TableEnd]);
     let pages = paginate(events.clone(), table_config(), 0);
     assert_table_pages(&events, &pages);
-    let boxes: Vec<(i16, i16, u16, bool)> =
-        pages[0].cells.iter().map(|cell| (cell.x, cell.y, cell.width, cell.open_top)).collect();
+    let boxes: Vec<(i16, i16, u16, bool, bool)> =
+        pages[0].cells.iter().map(|cell| (cell.x, cell.y, cell.width, cell.open_top, cell.open_bottom)).collect();
     // `wide` over the first two columns, `tall` in the third, whose place in the second row is
-    // an empty box without a top rule; the third row has its three cells.
+    // an empty box without a top rule, and the box of `tall` without its bottom rule; the third
+    // row has its three cells.
     assert_eq!(
         boxes,
         [
-            (0, 0, 43, false),
-            (42, 0, 42, false),
-            (0, 25, 22, false),
-            (21, 25, 22, false),
-            (42, 25, 42, true),
-            (0, 50, 22, false),
-            (21, 50, 22, false),
-            (42, 50, 42, false)
+            (0, 0, 43, false, false),
+            (42, 0, 42, false, true),
+            (0, 25, 22, false, false),
+            (21, 25, 22, false, false),
+            (42, 25, 42, true, false),
+            (0, 50, 22, false, false),
+            (21, 50, 22, false, false),
+            (42, 50, 42, false, false)
         ]
     );
+}
+
+/// Wherever a table starts on a page, its header row goes with its first row: it is never alone
+/// at the bottom of a page, to come again over that row on the next.
+#[test]
+fn a_header_row_is_never_alone_at_the_bottom_of_a_page() {
+    for lines in 0..12 {
+        let mut events = paragraphs(&[lines.max(1)][..usize::from(lines > 0)]);
+        events.extend(table(&cells(&[&["Head", "Also"], &["body", "more"], &["body", "more"]]), true));
+        let pages = paginate(events.clone(), table_config(), 0);
+        assert_table_pages(&events, &pages);
+        let shown = shown_words(&pages);
+        let page_of = |word: &str| shown.iter().find(|(shown, _)| shown == word).map(|(_, page)| *page);
+        assert_eq!(page_of("Head"), page_of("body"), "{lines} lines before");
+    }
 }
 
 /// A table of `rows` rows of two cells under a header row.
