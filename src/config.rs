@@ -134,7 +134,7 @@ const NORMAL_LINE_HEIGHT: u32 = 120;
 
 impl Typesetting {
     /// Every rule on: the pages of the current version.
-    pub const CURRENT: Self = Self::VERSION_5;
+    pub const CURRENT: Self = Self::VERSION_6;
 
     /// The rules of version 5, without the tables of version 6: the pages of version 5.
     pub const VERSION_5: Self = Self {
@@ -231,8 +231,10 @@ impl Default for Typesetting {
 /// advances, the kerning, the advance widths, bidi and the CJK line breaks, version 5 the
 /// typographic scale: the sizes of headings ([`Typesetting::heading_sizes`]) and those that the
 /// source gives blocks and runs (`Block::size`, `Block::line_height`, `InlineStyle::size` and
-/// `small_caps`), drawn at the nearest size of the font.
-pub const LAYOUT_VERSION: u32 = 5;
+/// `small_caps`), drawn at the nearest size of the font, version 6 tables
+/// ([`Typesetting::tables`]: rows of framed cells, [`crate::Page::cells`] and
+/// [`crate::Page::repeats`]).
+pub const LAYOUT_VERSION: u32 = 6;
 
 impl LayoutSettings {
     /// Height of one text line in pixels for a font line height.
