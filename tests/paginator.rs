@@ -3,13 +3,13 @@
 use std::io;
 
 use paperust_doc::{
-    Align, Baseline, Block, Direction, Event, EventSource, Image, ImageHandle, InlineStyle, Insets, Located,
+    Align, Baseline, Block, Direction, Event, EventSource, Image, ImageHandle, InlineStyle, Insets, Link, Located,
     MAX_RUN_BYTES, NoteEvents, NoteId, Progress, Role, SourcePos,
 };
 use paperust_fonts::Style;
 use paperust_layout::{
-    BlockStyle, ContentParser, LayoutSettings, LongBlocks, MAX_NOTES_PER_BATCH, MAX_SECTIONS, Page, PageElement,
-    PageNote, Paginated, Section, TextMeasure, Typesetting,
+    BlockStyle, ContentParser, LayoutSettings, LinkTarget, LongBlocks, MAX_NOTES_PER_BATCH, MAX_SECTIONS, Page,
+    PageElement, PageLink, PageNote, Paginated, Section, TextMeasure, Typesetting,
 };
 
 /// Every character 8 pixels wide, lines 20 pixels apart.
@@ -58,6 +58,11 @@ enum Owned {
     NoteRef(u16, &'static str),
     NoteStart(&'static str),
     NoteEnd,
+    /// A link to an id of a file (the start of the file if empty).
+    LinkTo(u16, &'static str),
+    LinkOut(&'static str),
+    LinkEnd,
+    Target(&'static str),
     /// Not an event: the events after it are in the file `spine` of the book.
     Spine(u16),
 }
@@ -234,6 +239,10 @@ impl EventSource for Script {
             Owned::NoteRef(spine, id) => Event::NoteRef { spine: *spine, id },
             Owned::NoteStart(id) => Event::NoteStart(id),
             Owned::NoteEnd => Event::NoteEnd,
+            Owned::LinkTo(spine, id) => Event::LinkStart(Link::Internal { spine: *spine, id }),
+            Owned::LinkOut(url) => Event::LinkStart(Link::External(url)),
+            Owned::LinkEnd => Event::LinkEnd,
+            Owned::Target(id) => Event::Target(id),
             Owned::Spine(_) => unreachable!("skipped above"),
         };
         Ok(Some(Located { pos, event }))
@@ -1779,6 +1788,120 @@ fn a_reference_without_a_word_marks_nothing() {
     let pages = paginate(events, config(), 0);
     let notes = notes_of(&pages);
     assert_eq!(notes, [("two".to_string(), 0, NoteId::new(0, "d"))], "the last reference of a word holds");
+}
+
+/// A book with links: within a paragraph, over line ends and into the next block, two next to
+/// each other, one whose words hyphenation splits, one without words, and a raised mark that is
+/// a reference to a note.
+fn linked_book() -> Vec<Owned> {
+    let mut events = vec![Owned::Language("en")];
+    for paragraph in 0..30u32 {
+        events.push(Owned::BlockStart(Block::PARAGRAPH));
+        events.push(Owned::Target("p"));
+        events.extend(runs(&"lorem ipsum dolor sit amet ".repeat(paragraph as usize % 4 + 1), InlineStyle::REGULAR));
+        match paragraph % 5 {
+            0 => {
+                events.push(Owned::LinkTo(1, "a"));
+                events.push(Owned::Run("see the chapter".into(), InlineStyle::REGULAR));
+                events.push(Owned::LinkEnd);
+            }
+            1 => {
+                // Into the next block.
+                events.push(Owned::LinkTo(2, ""));
+                events.push(Owned::Run("a long link that goes on and on over the lines".into(), InlineStyle::REGULAR));
+                events.push(Owned::BlockEnd);
+                events.push(Owned::BlockStart(Block::PARAGRAPH));
+                events.push(Owned::Run("and into the next paragraph".into(), InlineStyle::REGULAR));
+                events.push(Owned::LinkEnd);
+            }
+            2 => {
+                events.push(Owned::LinkOut("https://example.org"));
+                events.push(Owned::Run("one".into(), InlineStyle::REGULAR));
+                events.push(Owned::LinkEnd);
+                events.push(Owned::LinkTo(0, "b"));
+                events.push(Owned::Glued("two".into(), InlineStyle::REGULAR));
+                events.push(Owned::LinkEnd);
+                events.push(Owned::LinkTo(0, "empty"));
+                events.push(Owned::LinkEnd);
+            }
+            3 => {
+                events.push(Owned::LinkTo(0, "c"));
+                events.push(Owned::Run("incomprehensibilities".into(), InlineStyle::ITALIC));
+                events.push(Owned::LinkEnd);
+            }
+            _ => {
+                let raised = InlineStyle { baseline: Baseline::Super, ..InlineStyle::REGULAR };
+                events.push(Owned::Run("word".into(), InlineStyle::REGULAR));
+                events.push(Owned::LinkTo(0, "n"));
+                events.push(Owned::Glued("7".into(), raised));
+                events.push(Owned::NoteRef(0, "n"));
+                events.push(Owned::LinkEnd);
+            }
+        }
+        events.push(Owned::Run(" and words after".into(), InlineStyle::REGULAR));
+        events.push(Owned::BlockEnd);
+    }
+    events
+}
+
+/// The links of the pages: the words of each run, its page and where it leads.
+fn links_of(pages: &[Page]) -> Vec<(String, usize, LinkTarget)> {
+    let mut out = Vec::new();
+    for (index, page) in pages.iter().enumerate() {
+        for PageLink { line, first, last, target } in &page.links {
+            let PageElement::Line { line, .. } = &page.elements[usize::from(*line)] else {
+                panic!("a link off a line")
+            };
+            let words = &line.words[usize::from(*first)..=usize::from(*last)];
+            let text: Vec<_> = words.iter().map(|word| String::from_utf8_lossy(&word.text)).collect();
+            out.push((text.join(" "), index, target.clone()));
+        }
+    }
+    out
+}
+
+/// The words of links are marked run by run on each line, in any batches, and change nothing
+/// else on the pages: those of the book without links but for the marks (and the starts, as
+/// every event of a script takes a byte).
+#[test]
+fn links_mark_their_words_line_by_line() {
+    let mut config = config();
+    config.viewport_width = 200;
+    let pages = paginate(linked_book(), config.clone(), 0);
+    let links = links_of(&pages);
+    let chapter = LinkTarget::Internal(NoteId::new(1, "a"));
+    let start = LinkTarget::Start(2);
+    let web = LinkTarget::External("https://example.org".into());
+    let two = LinkTarget::Internal(NoteId::new(0, "b"));
+    let word = LinkTarget::Internal(NoteId::new(0, "c"));
+    let texts = |target: &LinkTarget| {
+        links.iter().filter(|(_, _, to)| to == target).map(|(text, ..)| text.as_str()).collect::<Vec<_>>()
+    };
+    assert_eq!(texts(&chapter).concat().matches("see").count(), 6, "{links:?}");
+    assert_eq!(texts(&web), ["one"; 6]);
+    assert_eq!(texts(&two), ["two"; 6], "a word cut by two links is in the second");
+    let long = texts(&start);
+    assert!(long.len() >= 12, "two blocks of several lines: {long:?}");
+    assert_eq!(long.join(" ").matches("into").count(), 6, "{long:?}");
+    assert_eq!(texts(&word).concat().matches("incomp").count(), 6);
+    assert!(texts(&word).iter().any(|text| text.ends_with('-')), "a split word: {links:?}");
+    assert!(links.iter().all(|(_, _, to)| *to != LinkTarget::Internal(NoteId::new(0, "empty"))));
+    assert!(links.iter().all(|(_, _, to)| *to != LinkTarget::Internal(NoteId::new(0, "n"))), "a note is no link");
+    // Also on the lines carried to the next page with a line that did not fit.
+    let outside = ["lorem", "ipsum", "dolor", "amet", "after"];
+    assert!(links.iter().all(|(text, ..)| outside.iter().all(|word| !text.contains(word))), "{links:?}");
+    assert!(pages.iter().any(|page| page.links.first().is_some_and(|link| link.line == 0)), "a page starts in one");
+    assert_eq!(notes_of(&pages).len(), 6);
+    for batch in [1, 2, 5] {
+        assert_eq!(paginate(linked_book(), config.clone(), batch), pages, "batches of {batch}");
+    }
+    let unlinked: Vec<Owned> = linked_book()
+        .into_iter()
+        .filter(|event| !matches!(event, Owned::LinkTo(..) | Owned::LinkOut(_) | Owned::LinkEnd | Owned::Target(_)))
+        .collect();
+    let elements = |pages: Vec<Page>| pages.into_iter().map(|page| page.elements).collect::<Vec<_>>();
+    let unmarked = pages.into_iter().map(|page| Page { links: Vec::new(), ..page }).collect();
+    assert_eq!(elements(unmarked), elements(paginate(unlinked, config, 0)));
 }
 
 /// The index of the notes: each body with the position of its start, a batch at a time, a batch
