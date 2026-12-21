@@ -3,13 +3,13 @@
 use std::io;
 
 use paperust_doc::{
-    Align, Baseline, Block, Direction, Event, EventSource, Image, ImageHandle, InlineStyle, Insets, Link, Located,
-    MAX_RUN_BYTES, NoteEvents, NoteId, Progress, Role, SourcePos,
+    Align, Baseline, Block, Cell, Direction, Event, EventSource, Image, ImageHandle, InlineStyle, Insets, Link,
+    Located, MAX_RUN_BYTES, NoteEvents, NoteId, Progress, Role, SourcePos,
 };
 use paperust_fonts::Style;
 use paperust_layout::{
-    BlockStyle, ContentParser, LayoutSettings, LinkTarget, LongBlocks, MAX_NOTES_PER_BATCH, MAX_SECTIONS, Page,
-    PageElement, PageLink, PageNote, Paginated, Section, TextMeasure, Typesetting,
+    BlockStyle, ContentParser, LayoutSettings, LinkTarget, LongBlocks, MAX_NOTES_PER_BATCH, MAX_SECTIONS,
+    MAX_TABLE_WORDS, Page, PageCell, PageElement, PageLink, PageNote, Paginated, Section, TextMeasure, Typesetting,
 };
 
 /// Every character 8 pixels wide, lines 20 pixels apart.
@@ -63,6 +63,12 @@ enum Owned {
     LinkOut(&'static str),
     LinkEnd,
     Target(&'static str),
+    TableStart,
+    RowStart,
+    CellStart(Cell),
+    CellEnd,
+    RowEnd,
+    TableEnd,
     /// Not an event: the events after it are in the file `spine` of the book.
     Spine(u16),
 }
@@ -243,6 +249,12 @@ impl EventSource for Script {
             Owned::LinkOut(url) => Event::LinkStart(Link::External(url)),
             Owned::LinkEnd => Event::LinkEnd,
             Owned::Target(id) => Event::Target(id),
+            Owned::TableStart => Event::TableStart,
+            Owned::RowStart => Event::RowStart,
+            Owned::CellStart(cell) => Event::CellStart(*cell),
+            Owned::CellEnd => Event::CellEnd,
+            Owned::RowEnd => Event::RowEnd,
+            Owned::TableEnd => Event::TableEnd,
             Owned::Spine(_) => unreachable!("skipped above"),
         };
         Ok(Some(Located { pos, event }))
@@ -1943,4 +1955,347 @@ fn a_note_is_laid_out_alone() {
     let mut pages = Vec::new();
     assert!(parser.parse_pages(&Monospace, &mut |page| pages.push(page), 0, &mut || false));
     assert_eq!(lines(&pages), ["0: The note 4 with", "20: words of its own", "--"]);
+}
+
+/// A table of rows of cells, each cell a run; the first row of header cells if `header`.
+fn table(rows: &[Vec<String>], header: bool) -> Vec<Owned> {
+    let mut events = vec![Owned::TableStart];
+    for (index, row) in rows.iter().enumerate() {
+        events.push(Owned::RowStart);
+        for cell in row {
+            events.push(Owned::CellStart(if header && index == 0 { Cell::HEADER } else { Cell::DATA }));
+            events.extend(runs(cell, InlineStyle::REGULAR));
+            events.push(Owned::CellEnd);
+        }
+        events.push(Owned::RowEnd);
+    }
+    events.push(Owned::TableEnd);
+    events
+}
+
+fn cells(rows: &[&[&str]]) -> Vec<Vec<String>> {
+    rows.iter().map(|row| row.iter().map(|cell| cell.to_string()).collect()).collect()
+}
+
+/// The settings of the tables: version 6, a page of 240 by 200 pixels.
+fn table_config() -> LayoutSettings {
+    LayoutSettings {
+        viewport_width: 240,
+        viewport_height: 200,
+        typesetting: Typesetting::VERSION_6,
+        hyphenation: false,
+        ..config()
+    }
+}
+
+/// The words of the pages that are not repeated, in order, with their pages.
+fn shown_words(pages: &[Page]) -> Vec<(String, usize)> {
+    let mut out = Vec::new();
+    for (index, page) in pages.iter().enumerate() {
+        for (number, element) in page.elements.iter().enumerate() {
+            let PageElement::Line { line, .. } = element else { continue };
+            if page.repeats.contains(&(number as u16)) {
+                continue;
+            }
+            out.extend(line.words.iter().map(|word| (String::from_utf8_lossy(&word.text).into_owned(), index)));
+        }
+    }
+    out
+}
+
+/// The words of a script, in order.
+fn script_words(events: &[Owned]) -> Vec<String> {
+    positions(events)
+        .0
+        .into_iter()
+        .filter_map(|content| match content {
+            Content::Word(word, _) => Some(word),
+            Content::Picture(_) => None,
+        })
+        .collect()
+}
+
+/// Every word of the script once on the pages, in order, and every page at its first word
+/// that is not repeated, the starts never going back.
+fn assert_table_pages(events: &[Owned], pages: &[Page]) {
+    let shown: Vec<String> = shown_words(pages).into_iter().map(|(word, _)| word).collect();
+    assert_eq!(shown, script_words(events));
+    assert_starts(events, &pages.iter().map(without_repeats).collect::<Vec<_>>());
+}
+
+/// A page without its repeated lines.
+fn without_repeats(page: &Page) -> Page {
+    let mut page = page.clone();
+    let mut number = 0u16;
+    let repeats = std::mem::take(&mut page.repeats);
+    page.elements.retain(|_| {
+        number += 1;
+        !repeats.contains(&(number - 1))
+    });
+    page.notes.clear();
+    page.links.clear();
+    page
+}
+
+/// The lines of the pages with their places: `x,y: words`, repeated ones marked `*`.
+fn framed_lines(pages: &[Page]) -> Vec<String> {
+    let mut out = Vec::new();
+    for page in pages {
+        for (number, element) in page.elements.iter().enumerate() {
+            let PageElement::Line { line, x, y } = element else { continue };
+            let words: Vec<_> = line.words.iter().map(|word| String::from_utf8_lossy(&word.text)).collect();
+            let mark = if page.repeats.contains(&(number as u16)) { "*" } else { "" };
+            out.push(format!("{mark}{x},{y}: {}", words.join(" ")));
+        }
+        out.push("--".into());
+    }
+    out
+}
+
+#[test]
+fn a_table_is_laid_out_as_rows_of_framed_cells() {
+    let mut events = paragraph("before");
+    events.extend(table(&cells(&[&["a", "bb"], &["ccc", "d"]]), false));
+    events.extend(paragraph("after"));
+    let pages = paginate(events.clone(), table_config(), 0);
+    assert_table_pages(&events, &pages);
+    // Columns as wide as their widest words, a rule and four pixels on either side of the text;
+    // rows of one line with two pixels above and below it, sharing their rules.
+    assert_eq!(
+        framed_lines(&pages),
+        ["0,0: before", "5,43: a", "38,43: bb", "5,68: ccc", "38,68: d", "0,115: after", "--"]
+    );
+    let cell = |x, y, width| PageCell { x, y, width, height: 26, open_top: false };
+    assert_eq!(pages[0].cells, [cell(0, 40, 34), cell(33, 40, 26), cell(0, 65, 34), cell(33, 65, 26)]);
+    assert!(pages[0].repeats.is_empty());
+    // The pages do not depend on the batches.
+    for batch in [1, 2, 5] {
+        assert_eq!(paginate(events.clone(), table_config(), batch), pages);
+    }
+}
+
+#[test]
+fn columns_share_the_page_by_what_their_words_ask() {
+    let long = "lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor";
+    let events = table(&cells(&[&["short", long], &["x", long]]), false);
+    let pages = paginate(events.clone(), table_config(), 0);
+    assert_table_pages(&events, &pages);
+    let edges: Vec<(i16, u16)> = pages[0].cells.iter().map(|cell| (cell.x, cell.width)).collect();
+    // The first column keeps its widest word; the second takes the rest of the page.
+    assert_eq!(edges[0], (0, 50));
+    assert_eq!(edges[1].0 + edges[1].1 as i16, 240);
+    for (line, _, _) in pages[0].lines() {
+        let end = line.words.last().map_or(0, |word| word.x as usize + 8 * word.text.len());
+        assert!(end <= 240 - 50 - 9, "a line of the second column within it: {end}");
+    }
+}
+
+#[test]
+fn a_cell_spans_columns_and_rows() {
+    let mut events = vec![Owned::TableStart, Owned::RowStart];
+    events.extend([
+        Owned::CellStart(Cell::DATA.spanning(2, 1)),
+        Owned::Run("wide".into(), InlineStyle::REGULAR),
+        Owned::CellEnd,
+        Owned::CellStart(Cell::DATA.spanning(1, 2)),
+        Owned::Run("tall".into(), InlineStyle::REGULAR),
+        Owned::CellEnd,
+        Owned::RowEnd,
+        Owned::RowStart,
+    ]);
+    for word in ["p", "q"] {
+        events.extend([Owned::CellStart(Cell::DATA), Owned::Run(word.into(), InlineStyle::REGULAR), Owned::CellEnd]);
+    }
+    events.extend([Owned::RowEnd, Owned::RowStart]);
+    for word in ["r", "s", "t"] {
+        events.extend([Owned::CellStart(Cell::DATA), Owned::Run(word.into(), InlineStyle::REGULAR), Owned::CellEnd]);
+    }
+    events.extend([Owned::RowEnd, Owned::TableEnd]);
+    let pages = paginate(events.clone(), table_config(), 0);
+    assert_table_pages(&events, &pages);
+    let boxes: Vec<(i16, i16, u16, bool)> =
+        pages[0].cells.iter().map(|cell| (cell.x, cell.y, cell.width, cell.open_top)).collect();
+    // `wide` over the first two columns, `tall` in the third, whose place in the second row is
+    // an empty box without a top rule; the third row has its three cells.
+    assert_eq!(
+        boxes,
+        [
+            (0, 0, 43, false),
+            (42, 0, 42, false),
+            (0, 25, 22, false),
+            (21, 25, 22, false),
+            (42, 25, 42, true),
+            (0, 50, 22, false),
+            (21, 50, 22, false),
+            (42, 50, 42, false)
+        ]
+    );
+}
+
+/// A table of `rows` rows of two cells under a header row.
+fn long_table(rows: usize) -> Vec<Owned> {
+    let mut all = vec![vec!["Name".to_string(), "Value".to_string()]];
+    all.extend((0..rows).map(|row| vec![format!("n{row}"), format!("v{row}")]));
+    table(&all, true)
+}
+
+#[test]
+fn the_header_row_is_drawn_again_on_every_page_a_table_goes_on_to() {
+    let events = long_table(20);
+    let pages = paginate(events.clone(), table_config(), 0);
+    assert!(pages.len() >= 3);
+    assert_table_pages(&events, &pages);
+    assert!(pages[0].repeats.is_empty(), "the header row of the first page is the table's own");
+    for page in &pages[1..] {
+        assert_eq!(page.repeats, [0, 1], "the header again");
+        let PageElement::Line { line, .. } = &page.elements[0] else { panic!("a line") };
+        assert_eq!(line.words[0].text, b"Name");
+        assert!(page.notes.is_empty() && page.links.is_empty());
+    }
+    // A header taller than a third of the page is not repeated.
+    let tall = LayoutSettings { viewport_height: 60, ..table_config() };
+    let pages = paginate(events.clone(), tall, 0);
+    assert!(pages.iter().all(|page| page.repeats.is_empty()));
+    assert_table_pages(&events, &pages);
+    for batch in [1, 3] {
+        assert_eq!(paginate(events.clone(), table_config(), batch), paginate(events.clone(), table_config(), 0));
+    }
+}
+
+#[test]
+fn a_table_too_wide_for_the_page_is_a_list_under_the_words_of_its_header() {
+    let header: Vec<String> = (0..8).map(|column| format!("Header{column}")).collect();
+    let row: Vec<String> = (0..8).map(|column| format!("value{column}")).collect();
+    let mut events = table(&[header, row.clone(), row], true);
+    events.extend(paragraph("after"));
+    let pages = paginate(events.clone(), table_config(), 0);
+    assert_table_pages(&events, &pages);
+    let lines = framed_lines(&pages);
+    // The header row once, line under line, then each cell beside its label.
+    assert_eq!(lines[0], "5,3: Header0");
+    assert_eq!(lines[7], "5,143: Header7");
+    assert_eq!(lines[8..10], ["*5,175: Header0", "70,175: value0"]);
+    assert!(lines.iter().any(|line| line.ends_with(": value0") && !line.starts_with('*')));
+    let labels = pages.iter().map(|page| page.repeats.len()).sum::<usize>();
+    assert_eq!(labels, 16, "a label for every cell");
+    for batch in [1, 2] {
+        assert_eq!(paginate(events.clone(), table_config(), batch), pages);
+    }
+}
+
+#[test]
+fn a_row_taller_than_a_page_is_cut_between_lines() {
+    let long = "word ".repeat(60);
+    let events = table(&cells(&[&["a", &long], &["b", "c"]]), false);
+    let pages = paginate(events.clone(), table_config(), 0);
+    assert!(pages.len() >= 2);
+    let shown: Vec<String> = shown_words(&pages).into_iter().map(|(word, _)| word).collect();
+    let mut expected = script_words(&events);
+    expected.sort();
+    let mut sorted = shown.clone();
+    sorted.sort();
+    assert_eq!(sorted, expected, "every word once");
+    // The second page goes on in boxes without their top rule.
+    assert!(pages[1].cells.iter().take(2).all(|cell| cell.open_top));
+    assert!(pages[0].cells.iter().all(|cell| cell.y + cell.height as i16 <= 200));
+    for batch in [1, 2] {
+        assert_eq!(paginate(events.clone(), table_config(), batch), pages);
+    }
+}
+
+#[test]
+fn a_table_past_the_bounds_goes_on_by_the_columns_of_its_first_rows() {
+    let rows = MAX_TABLE_WORDS; // two words a row: the bounds are passed halfway
+    let events = long_table(rows);
+    let pages = paginate(events.clone(), table_config(), 0);
+    assert_table_pages(&events, &pages);
+    let widths: Vec<u16> = pages.iter().flat_map(|page| page.cells.iter().map(|cell| cell.width)).collect();
+    assert!(widths.chunks(2).all(|pair| pair == &widths[..2]), "the same columns throughout");
+    for batch in [1, 7] {
+        assert_eq!(paginate(events.clone(), table_config(), batch), pages);
+    }
+    // A row longer than the bounds alone is cut, and goes on in a box without its top rule.
+    let long: Vec<String> = (0..MAX_TABLE_WORDS + 40).map(|word| format!("w{word}")).collect();
+    let events =
+        table(&[vec!["x".into(), "y".into()], vec!["z".into(), long.join(" ")], vec!["u".into(), "v".into()]], false);
+    let pages = paginate(events.clone(), table_config(), 0);
+    assert_table_pages(&events, &pages);
+    assert!(pages.iter().any(|page| page.cells.iter().any(|cell| cell.open_top)));
+    assert_eq!(paginate(events.clone(), table_config(), 1), pages);
+    // A first row past the bounds: paragraphs.
+    let events = table(&[vec![long.join(" "), "next".into()], vec!["a".into(), "b".into()]], false);
+    let pages = paginate(events.clone(), table_config(), 0);
+    assert_table_pages(&events, &pages);
+    assert!(pages.iter().all(|page| page.cells.is_empty()));
+    assert_eq!(paginate(events.clone(), table_config(), 1), pages);
+}
+
+#[test]
+fn notes_links_and_anchors_in_cells_go_to_their_pages() {
+    let mut events = vec![Owned::Anchor("t"), Owned::TableStart, Owned::RowStart, Owned::CellStart(Cell::DATA)];
+    events.extend([
+        Owned::Run("see".into(), InlineStyle::REGULAR),
+        Owned::NoteRef(0, "n1"),
+        Owned::CellEnd,
+        Owned::CellStart(Cell::DATA),
+        Owned::LinkTo(0, "x"),
+        Owned::Run("go there".into(), InlineStyle::REGULAR),
+        Owned::LinkEnd,
+        Owned::LineBreak,
+        Owned::Run("now".into(), InlineStyle::REGULAR),
+        Owned::CellEnd,
+        Owned::RowEnd,
+        Owned::TableEnd,
+    ]);
+    let mut parser = Paginated::new(Script::new(events.clone()), table_config());
+    let mut pages = Vec::new();
+    assert!(parser.parse_pages(&Monospace, &mut |page| pages.push(page), 0, &mut || false));
+    assert_eq!(pages[0].notes, [PageNote { line: 0, word: 0, note: NoteId::new(0, "n1") }]);
+    let target = LinkTarget::Internal(NoteId::new(0, "x"));
+    assert_eq!(pages[0].links, [PageLink { line: 1, first: 0, last: 1, target }]);
+    assert_eq!(parser.paginator().anchor_page(0, "t"), Some(0));
+    assert_eq!(framed_lines(&pages), ["5,3: see", "38,3: go there", "38,23: now", "--"]);
+}
+
+#[test]
+fn without_tables_each_cell_is_a_paragraph() {
+    let mut events = paragraph("before");
+    events.extend(table(&cells(&[&["a b", "c"], &["d", "e"]]), true));
+    let config = LayoutSettings { typesetting: Typesetting::VERSION_5, ..table_config() };
+    let pages = paginate(events.clone(), config, 0);
+    assert_starts(&events, &pages);
+    assert!(pages[0].cells.is_empty());
+    assert_eq!(lines(&pages), ["0: before", "40: a b", "80: c", "120: d", "160: e", "--"]);
+}
+
+#[test]
+fn a_heading_before_a_table_goes_to_the_next_page_with_its_first_row() {
+    let mut events = paragraph(&"text ".repeat(40));
+    events.extend(heading("Table"));
+    events.extend(table(&cells(&[&["a", "b"], &["c", "d"]]), false));
+    let pages = paginate(events.clone(), table_config(), 0);
+    assert_table_pages(&events, &pages);
+    let first = &pages[1].elements[0];
+    let PageElement::Line { line, .. } = first else { panic!("a line") };
+    assert_eq!(line.words[0].text, b"Table");
+    let off = LayoutSettings {
+        typesetting: Typesetting { keep_with_next: false, ..Typesetting::VERSION_6 },
+        ..table_config()
+    };
+    let pages = paginate(events.clone(), off, 0);
+    let PageElement::Line { line, .. } = &pages[1].elements[0] else { panic!("a line") };
+    assert_eq!(line.words[0].text, b"a");
+}
+
+#[test]
+fn table_events_outside_a_table_and_pictures_inside_one_do_no_harm() {
+    let mut events =
+        vec![Owned::RowStart, Owned::CellStart(Cell::DATA), Owned::Run("loose".into(), InlineStyle::REGULAR)];
+    events.extend([Owned::CellEnd, Owned::RowEnd, Owned::TableEnd, Owned::TableStart, Owned::TableStart]);
+    events.extend([Owned::Run("stray".into(), InlineStyle::REGULAR), picture(1, 20, 20)]);
+    events.extend([Owned::CellStart(Cell::DATA), Owned::Run("after".into(), InlineStyle::REGULAR), Owned::TableEnd]);
+    let pages = paginate(events.clone(), table_config(), 0);
+    let shown: Vec<String> = shown_words(&pages).into_iter().map(|(word, _)| word).collect();
+    assert_eq!(shown, ["loose", "stray", "after"]);
+    assert!(pages.iter().any(|page| page.elements.iter().any(|element| matches!(element, PageElement::Image { .. }))));
 }

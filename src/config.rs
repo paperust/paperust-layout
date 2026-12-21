@@ -101,6 +101,12 @@ pub struct Typesetting {
     /// two, no line break, as one word, each part in its own face. Off, the run starts a new
     /// word, as in version 4.
     pub joined_runs: bool,
+    /// Version 6: tables ([`paperust_doc::Event::TableStart`]) laid out as rows of cells, the
+    /// columns as wide as their words ask within the page, a thin frame around each cell, the
+    /// header row again at the top of each page the table goes on to; a table too wide for the
+    /// page as a list, each cell under the words of its column's header. Off, each cell is a
+    /// paragraph of its own.
+    pub tables: bool,
 }
 
 /// The size of a heading of each level from 1 to 6 in percent of the body text, with
@@ -130,7 +136,7 @@ impl Typesetting {
     /// Every rule on: the pages of the current version.
     pub const CURRENT: Self = Self::VERSION_5;
 
-    /// Every rule on: the pages of version 5.
+    /// The rules of version 5, without the tables of version 6: the pages of version 5.
     pub const VERSION_5: Self = Self {
         hyphen_flag: true,
         spread_leftover: true,
@@ -144,7 +150,11 @@ impl Typesetting {
         cjk_breaks: true,
         heading_sizes: true,
         joined_runs: true,
+        tables: false,
     };
+
+    /// Every rule on: the pages of version 6, with tables.
+    pub const VERSION_6: Self = Self { tables: true, ..Self::VERSION_5 };
 
     /// The rules of version 4, without those of version 5: the pages of version 4, kept for the
     /// tests that show what version 5 changed.
@@ -176,6 +186,7 @@ impl Typesetting {
             cjk_breaks,
             heading_sizes,
             joined_runs,
+            tables,
         } = *self;
         u32::from(hyphen_flag)
             | u32::from(spread_leftover) << 1
@@ -189,6 +200,7 @@ impl Typesetting {
             | u32::from(cjk_breaks) << 9
             | u32::from(heading_sizes) << 10
             | u32::from(joined_runs) << 11
+            | u32::from(tables) << 12
     }
 
     /// How the glyphs of a word are spaced when it is measured and drawn.
