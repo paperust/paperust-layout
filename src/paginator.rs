@@ -25,8 +25,8 @@ use std::io;
 use std::ops::RangeInclusive;
 
 use paperust_doc::{
-    Align, Baseline, Block, Direction, Event, EventSource, Image, ImageHandle, InlineStyle, Insets, MAX_RUN_BYTES,
-    NoteId, Role, SourcePos,
+    Align, Baseline, Block, Direction, Event, EventSource, Image, ImageHandle, InlineStyle, Insets, Link,
+    MAX_RUN_BYTES, NoteId, Role, SourcePos,
 };
 use paperust_fonts::Style;
 use paperust_hyphen::Hyphenator;
@@ -34,7 +34,7 @@ use paperust_hyphen::Hyphenator;
 use crate::config::{LayoutSettings, Typesetting, heading_size, line_height_scale};
 use crate::content::{ContentParser, MAX_SECTIONS, Section, push_title_word};
 use crate::measure::{TextMeasure, sized};
-use crate::page::{BlockStyle, Page, PageElement, PageNote, TextLine};
+use crate::page::{BlockStyle, LinkTarget, Page, PageElement, PageLink, PageNote, TextLine};
 use crate::parsed_text::{Face, LayoutContext, LineInfo, MAX_WORDS_PER_BLOCK, ParsedText};
 
 /// The most heading lines that go to the next page with the block after them
@@ -321,11 +321,14 @@ impl Sheet {
 
     /// Puts the lines `carried` from `cut` on, which left the page before, at the top of this
     /// fresh one, and the tail of the page before with them; `y` was the next line's place there.
-    fn carry(&mut self, cut: Cut, carried: Vec<PageElement>, mut notes: Vec<PageNote>, tail: Tail, y: i32) {
-        self.page.elements = carried;
+    fn carry(&mut self, cut: Cut, carried: Carried, tail: Tail, y: i32) {
+        let Carried { elements, mut notes, mut links } = carried;
+        self.page.elements = elements;
         let first = u16::try_from(cut.index()).unwrap_or(u16::MAX);
         notes.iter_mut().for_each(|note| note.line = note.line.saturating_sub(first));
+        links.iter_mut().for_each(|link| link.line = link.line.saturating_sub(first));
         self.page.notes = notes;
+        self.page.links = links;
         for element in &mut self.page.elements {
             if let PageElement::Line { y, .. } = element {
                 *y -= cut.y as i16;
@@ -335,6 +338,13 @@ impl Sheet {
         self.y = y - cut.y;
         self.tail = tail.after(cut);
     }
+}
+
+/// The lines that leave a full page for the next one, with their references and links.
+struct Carried {
+    elements: Vec<PageElement>,
+    notes: Vec<PageNote>,
+    links: Vec<PageLink>,
 }
 
 /// Names the file of a picture by the handle its image sink gave it.
@@ -394,22 +404,31 @@ impl Batch<'_> {
                 let elements = &mut sheet.page.elements;
                 let mut carried = Vec::with_capacity(elements.capacity());
                 carried.extend(elements.drain(cut.index()..));
-                // The references of the lines carried go with them.
+                // The references and links of the lines carried go with them.
                 let notes = &mut sheet.page.notes;
                 let first = notes.partition_point(|note| usize::from(note.line) < cut.index());
-                (carried, notes.split_off(first))
+                let notes = notes.split_off(first);
+                let links = &mut sheet.page.links;
+                let first = links.partition_point(|link| usize::from(link.line) < cut.index());
+                Carried { elements: carried, notes, links: links.split_off(first) }
             });
             placed.within_limit = self.complete_page(sheet);
-            if let (Some(cut), Some((carried, notes))) = (cut, carried) {
-                sheet.carry(cut, carried, notes, tail, y);
+            if let (Some(cut), Some(carried)) = (cut, carried) {
+                sheet.carry(cut, carried, tail, y);
                 placed.moved = Some(Moved { page: self.total - 1, from: cut.index });
             }
         }
         let (index, y) = (sheet.page.elements.len(), sheet.y);
         sheet.push(PageElement::Line { line, x, y: y as i16 }, *info.words.start());
-        if let Ok(line) = u16::try_from(index) {
-            let notes = info.notes.iter().flat_map(|notes| notes.0.iter());
-            sheet.page.notes.extend(notes.map(|&(word, note)| PageNote { line, word, note }));
+        if let (Ok(line), Some(marks)) = (u16::try_from(index), info.marks.as_deref()) {
+            sheet.page.notes.extend(marks.notes.iter().map(|&(word, note)| PageNote { line, word, note }));
+            let links = marks.links.iter().map(|(first, last, target)| PageLink {
+                line,
+                first: *first,
+                last: *last,
+                target: target.clone(),
+            });
+            sheet.page.links.extend(links);
         }
         sheet.note_line(index, info, y, heading);
         sheet.y += height;
@@ -809,7 +828,11 @@ impl Anchors {
 ///   them all to the pages on which they came.
 /// - `SpaceBelow`: the bottom inset of the open block from now on.
 /// - `NoteRef`: marks the last word of the open block as a reference to the note, which the
-///   line of that word carries ([`TextLine::notes`]); nothing without a word.
+///   line of that word carries to its page ([`Page::notes`]); nothing without a word. A link
+///   open is a reference to a note (a raised mark): its words are in no link.
+/// - `LinkStart` … `LinkEnd`: the words between them are in the link, which each line of them
+///   carries to its page as the run of its words ([`Page::links`]), in every block they are in.
+///   A link without words is none. `Target`: nothing (the reader finds them in the source).
 /// - `NoteStart` … `NoteEnd`: a note body, not of the flow: every event between them is left
 ///   out, as if it were not there. With [`Paginator::with_note_index`] the note and the position
 ///   of its `NoteStart` are kept for [`Paginator::take_notes`].
@@ -901,6 +924,8 @@ pub struct Paginator {
     /// The notes found and not taken yet, with the positions of their bodies, once
     /// [`Paginator::with_note_index`] asked for them.
     notes: Option<Vec<(NoteId, SourcePos)>>,
+    /// The link open ([`Event::LinkStart`]).
+    link: Option<LinkTarget>,
 }
 
 impl Paginator {
@@ -948,6 +973,7 @@ impl Paginator {
             overflow: Overflow::default(),
             note_depth: 0,
             notes: None,
+            link: None,
         }
     }
 
@@ -1155,7 +1181,31 @@ impl Paginator {
                 if let Some(block) = self.block.as_mut().filter(|_| self.open.is_some()) {
                     block.mark_note(NoteId::new(spine, id));
                 }
+                if self.link.take().is_some()
+                    && let Some(block) = self.block.as_mut()
+                {
+                    block.cancel_link();
+                }
             }
+            Event::LinkStart(link) => {
+                let target = match link {
+                    Link::Internal { spine, id: "" } => LinkTarget::Start(spine),
+                    Link::Internal { spine, id } => LinkTarget::Internal(NoteId::new(spine, id)),
+                    Link::External(url) => LinkTarget::External(url.into()),
+                };
+                if let Some(block) = self.block.as_mut() {
+                    block.start_link(target.clone());
+                }
+                self.link = Some(target);
+            }
+            Event::LinkEnd => {
+                if self.link.take().is_some()
+                    && let Some(block) = self.block.as_mut()
+                {
+                    block.end_link();
+                }
+            }
+            Event::Target(_) => {}
             _ => self.take_flow(event, pos, page),
         }
     }
@@ -1301,7 +1351,12 @@ impl Paginator {
             Event::PageBreak => self.steps.extend([Step::Drain, Step::PageBreak]),
             Event::BlockEnd => self.end_block(),
             Event::Anchor(id) => self.anchors.get_or_insert_default().defer(pos.spine, id, page),
-            Event::NoteRef { .. } | Event::NoteStart(_) | Event::NoteEnd => {}
+            Event::NoteRef { .. }
+            | Event::NoteStart(_)
+            | Event::NoteEnd
+            | Event::LinkStart(_)
+            | Event::LinkEnd
+            | Event::Target(_) => {}
         }
     }
 
@@ -1382,6 +1437,9 @@ impl Paginator {
         .with_indent(block.indent)
         .with_size(self.block_size);
         text.set_direction(self.direction);
+        if let Some(link) = &self.link {
+            text.start_link(link.clone());
+        }
         text
     }
 

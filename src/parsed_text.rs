@@ -11,7 +11,7 @@ use paperust_text::{Codepoints, Scripts, linebreak};
 
 use crate::config::Typesetting;
 use crate::measure::{SMALL_CAPS_PERCENT, TextMeasure, indent_text, sized, small_caps_runs};
-use crate::page::{BlockStyle, LineWord, TextLine};
+use crate::page::{BlockStyle, LineWord, LinkTarget, TextLine};
 
 /// Upper bound on the words laid out in one pass. A longer block is laid out in windows of this
 /// size, so the working memory stays bounded for pathological "paragraphs" such as source files.
@@ -157,7 +157,7 @@ struct Word {
     /// a line end, or because it is wider than the line, keep the position of the word.
     spine: u16,
     byte: u32,
-    /// [`HYPHEN_AFTER`], [`GLUED`], [`SMALL_CAPS`], [`JOINED`], [`NOTE`], the size step in four bits
+    /// [`HYPHEN_AFTER`], [`GLUED`], [`SMALL_CAPS`], [`JOINED`], [`NOTE`], [`LINK`], the size step in four bits
     /// ([`SIZE_SHIFT`]), the style in two ([`STYLE_SHIFT`]) and the baseline in two
     /// ([`BASELINE_SHIFT`]), in two bytes so that a word takes no more room (32 bytes).
     flags: u16,
@@ -183,6 +183,10 @@ const BASELINE_SHIFT: u16 = 10;
 /// The word is a reference to a note ([`ParsedText::mark_note`]): of a word split into pieces,
 /// the last piece.
 const NOTE: u16 = 1 << 12;
+/// The word is in a link ([`ParsedText::start_link`]): every piece of it.
+const LINK: u16 = 1 << 13;
+/// The word is the first of its link: of a word split into pieces, the first piece.
+const LINK_START: u16 = 1 << 14;
 
 impl Word {
     fn new(text: Vec<u8>, face: Face, pos: SourcePos) -> Self {
@@ -254,9 +258,11 @@ impl Word {
         SourcePos::new(self.spine, self.byte)
     }
 
-    /// A piece of this word, at its position, in its face.
+    /// A piece of this word, at its position, in its face, in its link (not its first word).
     fn piece(&self, text: Vec<u8>) -> Self {
-        Self::new(text, self.face(), self.pos())
+        let mut piece = Self::new(text, self.face(), self.pos());
+        piece.flags |= self.flags & LINK;
+        piece
     }
 
     /// The text as it is drawn: with its hyphen, if it has one.
@@ -279,16 +285,22 @@ pub struct LineInfo {
     pub first: bool,
     /// The last line of the block, as far as it has words.
     pub last: bool,
-    /// The words of the line that refer to notes: the index of each in [`TextLine::words`], and
-    /// its note; the paginator moves them to the page. `None` on most lines.
-    pub notes: Option<Box<LineNotes>>,
+    /// The words of the line that refer to notes and the words of its links; the paginator moves
+    /// them to the page. `None` on most lines.
+    pub marks: Option<Box<LineMarks>>,
 }
 
-/// The references to notes of a line ([`LineInfo::notes`]), boxed: one pointer in the line, so
-/// that a line waiting for its page (the lines of a long block past the page limit) costs 8
-/// bytes more, not the 24 of a vector.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LineNotes(pub Vec<(u16, NoteId)>);
+/// The references to notes and the links of a line ([`LineInfo::marks`]), boxed: one pointer in
+/// the line, so that a line waiting for its page (the lines of a long block past the page limit)
+/// costs 8 bytes more, not the 48 of two vectors.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LineMarks {
+    /// The words that refer to notes: the index of each in [`TextLine::words`], and its note.
+    pub notes: Vec<(u16, NoteId)>,
+    /// The links: the first and last index in [`TextLine::words`] of each run of words of one
+    /// link, and where it leads, in the order of the words.
+    pub links: Vec<(u16, u16, LinkTarget)>,
+}
 
 /// The breaks and widths of the lines of a pass.
 struct Lines<'a> {
@@ -364,6 +376,14 @@ pub struct ParsedText {
     /// The notes of the words marked [`NOTE`], by the position of the word, in the order of the
     /// words ([`Self::mark_note`]).
     notes: Vec<(SourcePos, NoteId)>,
+    /// The links of the words marked [`LINK_START`] not yet laid out, in their order, the open
+    /// one last ([`Self::start_link`]).
+    links: VecDeque<LinkTarget>,
+    /// The link of the words marked [`LINK`] being laid out: that of the last word marked
+    /// [`LINK_START`] laid out.
+    link: Option<LinkTarget>,
+    /// A link is open: the words added are in the last of `links`; and whether a word is.
+    link_open: Option<bool>,
 }
 
 impl ParsedText {
@@ -385,6 +405,9 @@ impl ParsedText {
             final_window: true,
             size: 0,
             notes: Vec::new(),
+            links: VecDeque::new(),
+            link: None,
+            link_open: None,
         }
     }
 
@@ -454,6 +477,56 @@ impl ParsedText {
         true
     }
 
+    /// The words added from now on are in a link to `target`, until [`Self::end_link`]. A link
+    /// open ends.
+    pub fn start_link(&mut self, target: LinkTarget) {
+        self.end_link();
+        self.links.push_back(target);
+        self.link_open = Some(false);
+    }
+
+    /// The words added from now on are in no link. A link without words is forgotten.
+    pub fn end_link(&mut self) {
+        if self.link_open.take() == Some(false) {
+            self.links.pop_back();
+        }
+    }
+
+    /// The open link is a reference to a note ([`paperust_doc::Event::NoteRef`]): its words
+    /// waiting here are in no link, and it ends.
+    pub fn cancel_link(&mut self) {
+        if self.link_open.take().is_none() {
+            return;
+        }
+        self.links.pop_back();
+        for word in self.words.iter_mut().rev() {
+            let first = word.flags & LINK_START != 0;
+            word.flags &= !(LINK | LINK_START);
+            if first {
+                break;
+            }
+        }
+    }
+
+    /// The word at the end of the queue, in the open link if there is one.
+    fn push_word(&mut self, mut word: Word) {
+        if let Some(words) = self.link_open.as_mut() {
+            word.flags |= if std::mem::replace(words, true) { LINK } else { LINK | LINK_START };
+        }
+        self.words.push_back(word);
+    }
+
+    /// The link of a word marked [`LINK`] being laid out, the words before it laid out.
+    fn link_of(&mut self, flags: u16) -> Option<LinkTarget> {
+        if flags & LINK_START != 0 {
+            self.link = self.links.pop_front();
+        }
+        if flags & LINK == 0 {
+            return None;
+        }
+        self.link.clone()
+    }
+
     /// The note of the word at `pos` marked [`NOTE`], taken out of the notes.
     fn take_note(&mut self, pos: SourcePos) -> Option<NoteId> {
         let index = self.notes.iter().position(|(at, _)| *at == pos)?;
@@ -494,7 +567,7 @@ impl ParsedText {
             return self.add_word_with_breaks(word, face, pos);
         }
         if !Codepoints::new(&word).any(is_cjk) {
-            self.words.push_back(Word::new(word, face, pos));
+            self.push_word(Word::new(word, face, pos));
             return pos;
         }
 
@@ -510,11 +583,11 @@ impl ParsedText {
             let Some(cp) = codepoints.next() else { break };
             if is_cjk(cp) {
                 if !run.is_empty() {
-                    self.words.push_back(Word::new(std::mem::take(&mut run), face, at(run_start)));
+                    self.push_word(Word::new(std::mem::take(&mut run), face, at(run_start)));
                 }
                 let mut single = Vec::with_capacity(4);
                 push_codepoint(&mut single, cp);
-                self.words.push_back(Word::new(single, face, at(offset)));
+                self.push_word(Word::new(single, face, at(offset)));
             } else {
                 if run.is_empty() {
                     run_start = offset;
@@ -523,7 +596,7 @@ impl ParsedText {
             }
         }
         if !run.is_empty() {
-            self.words.push_back(Word::new(run, face, at(run_start)));
+            self.push_word(Word::new(run, face, at(run_start)));
         }
         self.words.back().map_or(pos, Word::pos)
     }
@@ -533,7 +606,7 @@ impl ParsedText {
     /// offset and glued to the piece before it.
     fn add_word_with_breaks(&mut self, word: Vec<u8>, face: Face, pos: SourcePos) -> SourcePos {
         if !Codepoints::new(&word).any(linebreak::is_ideographic) {
-            self.words.push_back(Word::new(word, face, pos));
+            self.push_word(Word::new(word, face, pos));
             return pos;
         }
         let at = |offset: usize| {
@@ -550,14 +623,14 @@ impl ParsedText {
             {
                 let mut piece = Word::new(word[start..offset].to_vec(), face, at(start));
                 piece.flags |= if start > 0 { GLUED } else { 0 };
-                self.words.push_back(piece);
+                self.push_word(piece);
                 start = offset;
             }
             previous = Some(cp);
         }
         let mut piece = Word::new(word[start..].to_vec(), face, at(start));
         piece.flags |= if start > 0 { GLUED } else { 0 };
-        self.words.push_back(piece);
+        self.push_word(piece);
         at(start)
     }
 
@@ -760,6 +833,8 @@ impl ParsedText {
             window.level = self.level.or_else(|| self.typesetting.bidi.then(|| self.paragraph_level()));
             window.words = std::mem::replace(&mut self.words, rest);
             window.notes = std::mem::take(&mut self.notes);
+            window.links = std::mem::take(&mut self.links);
+            window.link = self.link.take();
 
             // Only the final window honours `include_last_line`; earlier windows must emit their
             // last line, or a line in the middle of the paragraph would be dropped.
@@ -775,6 +850,8 @@ impl ParsedText {
             self.lines_out = window.lines_out;
             self.level = window.level;
             self.notes = std::mem::take(&mut window.notes);
+            self.links = std::mem::take(&mut window.links);
+            self.link = window.link.take();
 
             // Take back the words the window did not consume: an abort, or a deferred last line.
             while let Some(word) = window.words.pop_back() {
@@ -1018,7 +1095,7 @@ impl ParsedText {
             words: line[0].pos()..=line[line.len() - 1].pos(),
             first: !std::mem::replace(&mut self.lines_out, true),
             last: last && self.final_window,
-            notes: None,
+            marks: None,
         }
     }
 
@@ -1041,8 +1118,9 @@ impl ParsedText {
         let info = self.line_info(&words_of_line, line.last);
 
         let mut words = Vec::with_capacity(word_count);
-        // The words marked as references, by the index of their last piece shown.
-        let mut marked = Vec::new();
+        // The words marked as references, by the index of their last piece shown, and the words
+        // in links, by the indexes of their pieces.
+        let (mut marked, mut linked) = (Vec::new(), Vec::new());
         if self.rtl {
             let mut x = page_width - indent;
             if style == BlockStyle::Center {
@@ -1051,8 +1129,10 @@ impl ParsedText {
             for (index, word) in words_of_line.into_iter().enumerate() {
                 x = (x - i32::from(line_widths[index])).max(0);
                 let (face, note) = (word.face(), word.is_note().then(|| word.pos()));
+                let (first, link) = (words.len(), word.flags);
                 push_shown(&mut words, measure, word.into_shown(), x, face, false, page_width);
                 marked.extend(note.map(|pos| (words.len() - 1, pos)));
+                linked.push((first, words.len() - 1, link));
                 x -= gap_after(index);
             }
         } else {
@@ -1064,25 +1144,47 @@ impl ParsedText {
                 };
             for (index, word) in words_of_line.into_iter().enumerate() {
                 let (face, note) = (word.face(), word.is_note().then(|| word.pos()));
+                let (first, link) = (words.len(), word.flags);
                 push_shown(&mut words, measure, word.into_shown(), x, face, false, page_width);
                 marked.extend(note.map(|pos| (words.len() - 1, pos)));
+                linked.push((first, words.len() - 1, link));
                 x += i32::from(line_widths[index]) + gap_after(index);
             }
         }
 
         let mut info = info;
-        info.notes = self.line_notes(marked);
+        info.marks = self.line_marks(marked, linked);
         process_line(TextLine { words, style }, info);
     }
 
-    /// The notes of the words `marked` on a line: the index of the word shown last of each, and
-    /// its position.
-    fn line_notes(&mut self, marked: Vec<(usize, SourcePos)>) -> Option<Box<LineNotes>> {
+    /// The marks of a line: the notes of the words `marked` (the index of the word shown last of
+    /// each, and its position) and the links of the words `linked` (the indexes of the first and
+    /// last piece shown of each word of the line, and its flags), the words of one link next to
+    /// each other in one run.
+    fn line_marks(
+        &mut self,
+        marked: Vec<(usize, SourcePos)>,
+        linked: Vec<(usize, usize, u16)>,
+    ) -> Option<Box<LineMarks>> {
         let notes: Vec<_> = marked
             .into_iter()
             .filter_map(|(word, pos)| Some((u16::try_from(word).ok()?, self.take_note(pos)?)))
             .collect();
-        (!notes.is_empty()).then(|| Box::new(LineNotes(notes)))
+        let mut links: Vec<(u16, u16, LinkTarget)> = Vec::new();
+        let mut run_open = false;
+        for (first, last, flags) in linked {
+            let target = self.link_of(flags);
+            let (Some(target), Ok(first), Ok(last)) = (target, u16::try_from(first), u16::try_from(last)) else {
+                run_open = false;
+                continue;
+            };
+            match links.last_mut() {
+                Some((_, end, _)) if run_open && flags & LINK_START == 0 => *end = last,
+                _ => links.push((first, last, target)),
+            }
+            run_open = true;
+        }
+        (!notes.is_empty() || !links.is_empty()).then(|| Box::new(LineMarks { notes, links }))
     }
 
     /// [`Self::extract_line`] with bidi: each word in its pieces of one level, measured again
@@ -1181,7 +1283,7 @@ impl ParsedText {
         let words_of_line: Vec<Word> = self.words.drain(..word_count).collect();
         let info = self.line_info(&words_of_line, line.last);
         let mut words = Vec::with_capacity(pieces.len());
-        let mut marked = Vec::new();
+        let (mut marked, mut linked) = (Vec::new(), Vec::new());
         for (at, &(index, start, end, piece_level, _)) in pieces.iter().enumerate() {
             let word = &words_of_line[index];
             let mut text = word.text[start..end].to_vec();
@@ -1190,13 +1292,21 @@ impl ParsedText {
                 text.push(b'-');
             }
             let x = placed[at].1.clamp(0, page_width);
+            let first = words.len();
             push_shown(&mut words, measure, text, x, word.face(), piece_level % 2 == 1, page_width);
             if last_piece && word.is_note() {
                 marked.push((words.len() - 1, word.pos()));
             }
+            // The flags of a word for its first piece shown only: one link start.
+            let flags = if pieces[..at].last().is_some_and(|before| before.0 == index) {
+                word.flags & !LINK_START
+            } else {
+                word.flags
+            };
+            linked.push((first, words.len() - 1, flags & (LINK | LINK_START)));
         }
         let mut info = info;
-        info.notes = self.line_notes(marked);
+        info.marks = self.line_marks(marked, linked);
         process_line(TextLine { words, style }, info);
     }
 

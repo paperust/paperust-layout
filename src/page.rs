@@ -1,6 +1,7 @@
 //! Laid-out content: lines of positioned words and pages of lines.
 
 use std::fmt;
+use std::sync::Arc;
 
 use paperust_doc::{Baseline, NoteId, SourcePos};
 use paperust_fonts::Style;
@@ -90,6 +91,30 @@ pub struct PageNote {
     pub note: NoteId,
 }
 
+/// Where a link leads ([`paperust_doc::Link`]).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum LinkTarget {
+    /// The element of an id in a file of the book.
+    Internal(NoteId),
+    /// The start of a file of the book.
+    Start(u16),
+    /// Out of the book: its URL (or a path the book does not hold), at most
+    /// [`paperust_doc::MAX_RUN_BYTES`] bytes.
+    External(Arc<str>),
+}
+
+/// The words of a page in a link, on one line ([`paperust_doc::Event::LinkStart`]): the index of
+/// the line in [`Page::elements`], of its first and last word in [`TextLine::words`] (the pieces
+/// drawn), and where the link leads. A link over several lines is one of these per line, in the
+/// order of the lines; two links next to each other on a line are two.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageLink {
+    pub line: u16,
+    pub first: u16,
+    pub last: u16,
+    pub target: LinkTarget,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PageElement {
     Line {
@@ -122,16 +147,22 @@ pub struct Page {
     /// The words of the page that refer to notes, in the order of the lines and their words: one
     /// list for the page, so that a line without references costs nothing.
     pub notes: Vec<PageNote>,
+    /// The words of the page in links, in the order of the lines and their words.
+    pub links: Vec<PageLink>,
 }
 
 impl fmt::Debug for Page {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // As derived, with `notes` shown only when there are any, so that the debug form of the
-        // pages without them, which tests hash into digests, is that of before the field.
+        // As derived, with `notes` and `links` shown only when there are any, so that the debug
+        // form of the pages without them, which tests hash into digests, is that of before the
+        // fields.
         let mut page = f.debug_struct("Page");
         page.field("elements", &self.elements).field("start", &self.start);
         if !self.notes.is_empty() {
             page.field("notes", &self.notes);
+        }
+        if !self.links.is_empty() {
+            page.field("links", &self.links);
         }
         page.finish()
     }

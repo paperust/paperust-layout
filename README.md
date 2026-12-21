@@ -89,7 +89,12 @@ own page cache).
   `NoteStart` and `NoteEnd` (a note body) are left out of the flow; `with_note_index` keeps each
   note found with the position of its body for `take_notes`, a batch ending once
   `MAX_NOTES_PER_BATCH` (64) wait. The events of one note (`NoteEvents` of paperust-doc) are laid
-  out alone as any document. `Paginated` pairs a source with it as a
+  out alone as any document. Links: the words between `LinkStart` and `LinkEnd` (also over the
+  blocks they span) are kept by their page as `PageLink`s (`Page::links`: per line the index of
+  the line, of the first and last word of the run of one link, and its `LinkTarget`, an id of a
+  file, the start of a file, or a URL out of the book); a word cut by two links is in the second,
+  a link without words is none, a `NoteRef` inside a link (a raised mark) makes it none, and
+  `Target`s place nothing. Links and notes change no line. `Paginated` pairs a source with it as a
   `ContentParser`. Every format goes through it; the formats themselves are read by the
   `TextSource`, `MarkdownSource`, `Fb2Source` and `HtmlSource` of paperust-formats.
 - `ContentParser`: the trait of a book parser, resumable in batches: `parse_pages` with a page
@@ -134,8 +139,10 @@ own page cache).
   and at most 32 anchors waiting for their page. A word in the block keeps its position in 6
   bytes of padding it had anyway: the block takes no more memory. A reference to a note is a
   bit of the word and 24 bytes in its block until its line is laid out, and 16 on its page (a
-  page without references pays nothing more); a line waiting for its page (`LineInfo`) holds its
-  references behind one pointer, 8 bytes more than before notes;
+  page without references pays nothing more); a word in a link is two bits of the word, its link
+  one entry in its block until its last line is laid out (24 bytes, and the URL of an external
+  one), and 32 bytes per line on its page; a line waiting for its page (`LineInfo`) holds its
+  references and links behind one pointer (`LineMarks`), 8 bytes more than before notes;
   with `with_note_index`, at most `MAX_NOTES_PER_BATCH` notes wait for the caller.
 - `MAX_SECTIONS` (1000) chapters are kept per book and `MAX_SECTION_TITLE_BYTES` (120) bytes per
   title; `Section::push_title_word` and the sources enforce the second, the `Paginator` and the
