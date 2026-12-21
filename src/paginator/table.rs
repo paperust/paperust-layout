@@ -15,9 +15,9 @@
 //!   rest go on at the top of the next page in boxes without their top rule). A cell spanning
 //!   rows has its words in its first row, which grows to hold them, and boxes without a top rule
 //!   below it, so that its frame reads as one. The header rows (the first rows whose cells are
-//!   all headers, at most three, and only if they take at most a third of the page) are drawn
-//!   again at the top of every page the table goes on to, as repeated lines
-//!   ([`Page::repeats`](crate::Page::repeats)). A heading right before a table goes to the next
+//!   all headers, at most three, and only if they take at most a third of the page) go on a page
+//!   only with room for a row under them, and are drawn again at the top of every page the table
+//!   goes on to, as repeated lines ([`Page::repeats`](crate::Page::repeats)). A heading right before a table goes to the next
 //!   page with its first row ([`Typesetting::keep_with_next`](crate::Typesetting::keep_with_next)).
 //! - **The list.** A table too wide for the page: its header rows as one box of their cells,
 //!   line under line, then every cell of every other row in a row of its own, the words of its
