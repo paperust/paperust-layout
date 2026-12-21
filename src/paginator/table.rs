@@ -1312,7 +1312,6 @@ impl Table {
         self.notes.drain(..notes_first);
         // The links the items kept name, and the one open, numbered again in their order.
         let mut kept = vec![u16::MAX; self.links.len()];
-        let mut count = 0u16;
         let open = match self.link {
             Some(OpenLink::Kept(index)) => Some(index),
             _ => None,
@@ -1320,20 +1319,19 @@ impl Table {
         let named =
             self.items.iter().filter_map(|item| if let Item::LinkStart(index) = *item { Some(index) } else { None });
         for index in named.chain(open) {
-            if let Some(slot) = kept.get_mut(usize::from(index))
-                && *slot == u16::MAX
-            {
-                (*slot, count) = (count, count + 1);
+            if let Some(slot) = kept.get_mut(usize::from(index)) {
+                *slot = 0;
             }
         }
-        let mut ordered: Vec<(u16, LinkTarget)> = kept
-            .iter()
-            .zip(self.links.drain(..))
-            .filter(|(slot, _)| **slot != u16::MAX)
-            .map(|(slot, link)| (*slot, link))
-            .collect();
-        ordered.sort_by_key(|(slot, _)| *slot);
-        self.links.extend(ordered.into_iter().map(|(_, link)| link));
+        let mut count = 0u16;
+        for slot in kept.iter_mut().filter(|slot| **slot == 0) {
+            (*slot, count) = (count, count + 1);
+        }
+        let mut index = 0;
+        self.links.retain(|_| {
+            index += 1;
+            kept[index - 1] != u16::MAX
+        });
         self.url_bytes = self.links.iter().map(url_len).sum();
         for item in &mut self.items {
             match item {
