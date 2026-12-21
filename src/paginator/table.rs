@@ -612,7 +612,8 @@ impl Table {
         let fresh = |link: Option<u16>| {
             let mut text = ParsedText::new(style, 0, settings.hyphenation, false)
                 .with_typesetting(settings.typesetting)
-                .with_indent(Some(0));
+                .with_indent(Some(0))
+                .in_cell();
             text.set_direction(with.paginator.direction);
             if let Some(target) = link.filter(|_| marks).and_then(|link| self.links.get(usize::from(link))) {
                 text.start_link(target.clone());
