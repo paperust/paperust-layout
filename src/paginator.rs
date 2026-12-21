@@ -1862,7 +1862,7 @@ impl Paginator {
                     let face = self.run_face(measure);
                     let marker = self.run_marker;
                     while let Some((start, end)) = if marker {
-                        Some((0, self.run.len())).filter(|_| self.cursor == 0)
+                        (self.cursor == 0).then_some((0, self.run.len()))
                     } else {
                         next_word(&self.run, self.cursor as usize)
                     } {

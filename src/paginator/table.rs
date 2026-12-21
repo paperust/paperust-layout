@@ -505,7 +505,7 @@ impl Table {
                 &context,
                 &mut |line, info| {
                     let height = line_height(&line, with.measure, with.batch, 0, 100);
-                    let info = Some(info).filter(|_| marks);
+                    let info = marks.then_some(info);
                     out.push(CellLine { line, info, dy, height });
                     dy += height;
                 },
