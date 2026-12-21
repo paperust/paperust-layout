@@ -56,7 +56,8 @@ own page cache).
   [paperust-doc](https://github.com/paperust/paperust-doc). It pulls events from an `EventSource`
   and lays them out: a `ParsedText` per block (alignment from the event or the reader's setting,
   the first-line indent from the block's `indent` in pixels or else the setting, inline styles to font styles, the language's hyphenation patterns when
-  `LayoutSettings::hyphenation` is on, the direction of a `Direction` event on: `Ltr`, `Rtl`, or `Auto`, each paragraph's own), the paragraph
+  `LayoutSettings::hyphenation` is on (the built-in ones, else the pattern file that the caller's
+  `with_pattern_files` finds for the tag of the `Language` event, else none), the direction of a `Direction` event on: `Ltr`, `Rtl`, or `Auto`, each paragraph's own), the paragraph
   spacing after a block with words, line breaks, empty lines, page breaks (also a block's
   `break_before`, which starts a page unless the page is empty), chapters (`sections`: a
   `Chapter` event gets the page of its block's first line, a `ChapterStart` the page it starts

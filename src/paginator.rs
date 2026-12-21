@@ -23,13 +23,14 @@
 use std::cell::Cell as Flag;
 use std::io;
 use std::ops::RangeInclusive;
+use std::sync::Arc;
 
 use paperust_doc::{
     Align, Baseline, Block, Cell, Direction, Event, EventSource, Image, ImageHandle, InlineStyle, Insets, Link,
     MAX_RUN_BYTES, NoteId, Role, SourcePos,
 };
 use paperust_fonts::Style;
-use paperust_hyphen::Hyphenator;
+use paperust_hyphen::{Hyphenator, PatternFile};
 
 use crate::config::{LayoutSettings, Typesetting, heading_size, line_height_scale};
 use crate::content::{ContentParser, MAX_SECTIONS, Section, push_title_word};
@@ -369,6 +370,10 @@ struct Carried {
 
 /// Names the file of a picture by the handle its image sink gave it.
 type ImageNames = dyn Fn(ImageHandle) -> String;
+
+/// Finds the pattern file of a language tag that is not built in
+/// ([`Paginator::with_pattern_files`]).
+type PatternFiles = dyn FnMut(&str) -> Option<Arc<PatternFile>>;
 
 /// What one `paginate` call needs to place lines.
 struct Batch<'a> {
@@ -816,7 +821,8 @@ impl Anchors {
 ///
 /// What it does with each event:
 /// - `Language`: with hyphenation on in the [`LayoutSettings`], the patterns of that language
-///   hyphenate the words laid out from then on.
+///   hyphenate the words laid out from then on: the built-in ones, else those of the pattern file
+///   that [`Paginator::with_pattern_files`] finds for the tag, else none.
 /// - `Direction`: right-to-left (or back) for the open block and the blocks after it.
 /// - `BlockStart`: opens a block; a block still open is closed first. Alignment
 ///   [`Align::Default`] is the reader's paragraph setting; the first line is indented by the
@@ -921,6 +927,8 @@ pub struct Paginator {
     picture_pos: SourcePos,
     /// Names the file of a picture on the page.
     image_names: Option<Box<ImageNames>>,
+    /// Finds the pattern files of languages that are not built in.
+    pattern_files: Option<Box<PatternFiles>>,
     /// A chapter started ([`Event::ChapterStart`]) and waits to learn its page.
     chapter_start: bool,
     /// The words of runs name the last chapter ([`Event::TitleStart`]).
@@ -991,6 +999,7 @@ impl Paginator {
             picture_size: (0, 0),
             picture_pos: SourcePos::START,
             image_names: None,
+            pattern_files: None,
             chapter_start: false,
             naming: false,
             chapter_dropped: false,
@@ -1055,6 +1064,15 @@ impl Paginator {
     /// Without it the path is the handle in 16 hexadecimal digits.
     pub fn with_image_names(mut self, names: impl Fn(ImageHandle) -> String + 'static) -> Self {
         self.image_names = Some(Box::new(names));
+        self
+    }
+
+    /// Finds the patterns of a language that is not built in: with hyphenation on, an
+    /// [`Event::Language`] whose tag names no built-in language asks `find` for a pattern file
+    /// with the tag as the event gives it. Without it, or when `find` has none, only explicit
+    /// hyphens break the words of that language.
+    pub fn with_pattern_files(mut self, find: impl FnMut(&str) -> Option<Arc<PatternFile>> + 'static) -> Self {
+        self.pattern_files = Some(Box::new(find));
         self
     }
 
@@ -1280,6 +1298,11 @@ impl Paginator {
             Event::Language(tag) => {
                 if self.settings.hyphenation {
                     self.hyphenator = Hyphenator::for_language(tag);
+                    if self.hyphenator.language().is_none()
+                        && let Some(file) = self.pattern_files.as_mut().and_then(|find| find(tag))
+                    {
+                        self.hyphenator = Hyphenator::with_patterns(file);
+                    }
                 }
             }
             Event::Direction(direction) => {
@@ -1709,7 +1732,7 @@ impl Paginator {
                     let viewport_width = self.settings.viewport_width;
                     let inset = u32::from(insets.left) + u32::from(insets.right);
                     let width = u16::try_from(inset).ok().and_then(|inset| viewport_width.checked_sub(inset));
-                    let hyphenator = self.hyphenator;
+                    let hyphenator = self.hyphenator.clone();
                     let context = LayoutContext {
                         measure,
                         hyphenator: &hyphenator,
@@ -1973,6 +1996,13 @@ impl<S: EventSource> Paginated<S> {
     /// The rules of HTML; see [`Paginator::with_html_blocks`].
     pub fn with_html_blocks(mut self) -> Self {
         self.paginator = self.paginator.with_html_blocks();
+        self
+    }
+
+    /// Finds the patterns of languages that are not built in; see
+    /// [`Paginator::with_pattern_files`].
+    pub fn with_pattern_files(mut self, find: impl FnMut(&str) -> Option<Arc<PatternFile>> + 'static) -> Self {
+        self.paginator = self.paginator.with_pattern_files(find);
         self
     }
 

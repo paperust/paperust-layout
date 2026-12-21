@@ -2455,3 +2455,69 @@ fn table_events_outside_a_table_and_pictures_inside_one_do_no_harm() {
     assert_eq!(shown, ["loose", "stray", "after", "tail"]);
     assert!(pages.iter().any(|page| page.elements.iter().any(|element| matches!(element, PageElement::Image { .. }))));
 }
+
+/// A pattern file of the tag `pl` without patterns but the exception `abcdefgh` (`abc-de-fgh`),
+/// with the letters `a` to `z` (format version 1 of paperust-hyphen).
+fn pattern_file() -> std::sync::Arc<paperust_hyphen::PatternFile> {
+    use paperust_hyphen::file::{HEADER_LEN, MAGIC, VERSION, checksum};
+    let letters: Vec<u8> =
+        ('a'..='z').flat_map(|c| [u32::from(c).to_le_bytes(), u32::from(c).to_le_bytes()]).flatten().collect();
+    let trie = [0u8, 0, 0, 0, 0];
+    let mut exceptions = 4u32.to_le_bytes().to_vec();
+    exceptions.extend_from_slice(&[8]);
+    exceptions.extend_from_slice(b"abcdefgh");
+    exceptions.extend_from_slice(&[2, 3, 5]);
+    let trie_at = HEADER_LEN + letters.len();
+    let exceptions_at = trie_at + trie.len();
+    let len = exceptions_at + exceptions.len();
+    let mut bytes = MAGIC.to_vec();
+    bytes.extend_from_slice(&[VERSION, 2, 2, 0]);
+    bytes.extend_from_slice(b"pl\0\0\0\0\0\0");
+    for value in [len, 0, HEADER_LEN, letters.len(), trie_at, trie.len(), exceptions_at, exceptions.len(), 1, 0] {
+        bytes.extend_from_slice(&(value as u32).to_le_bytes());
+    }
+    bytes.extend_from_slice(&letters);
+    bytes.extend_from_slice(&trie);
+    bytes.extend_from_slice(&exceptions);
+    let sum = checksum(&bytes[HEADER_LEN..]);
+    bytes[20..24].copy_from_slice(&sum.to_le_bytes());
+    std::sync::Arc::new(paperust_hyphen::PatternFile::parse(bytes).unwrap())
+}
+
+#[test]
+fn languages_that_are_not_built_in_take_their_pattern_file() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    // 12 letters and a space leave room for `abcde` and its hyphen, not for `abcdefgh`.
+    let book = |language| {
+        let mut events = vec![Owned::Language(language)];
+        events.extend(paragraph("xxxxxxxxxxxx abcdefgh"));
+        events
+    };
+    let lay_out = |language, hyphenation| {
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let found = Rc::clone(&asked);
+        let mut parser = Paginated::new(Script::new(book(language)), LayoutSettings { hyphenation, ..config() })
+            .with_pattern_files(move |tag| {
+                found.borrow_mut().push(tag.to_string());
+                (tag == "pl-PL").then(pattern_file)
+            });
+        let mut pages = Vec::new();
+        while parser.has_more_content() {
+            assert!(parser.parse_pages(&Monospace, &mut |page| pages.push(page), 10, &mut || false));
+        }
+        let asked = asked.borrow().clone();
+        (lines(&pages), asked)
+    };
+    let (with_file, asked) = lay_out("pl-PL", true);
+    assert_eq!(asked, ["pl-PL"], "asked once, with the tag of the event");
+    assert_eq!(with_file[0], "0: xxxxxxxxxxxx abcde-", "broken at the exception");
+    let (without_file, asked) = lay_out("cs", true);
+    assert_eq!(asked, ["cs"]);
+    assert_eq!(without_file[0], "0: xxxxxxxxxxxx", "no file, no patterns");
+    // A built-in language and hyphenation off ask for no file.
+    assert_eq!(lay_out("en", true).1, Vec::<String>::new());
+    let (off, asked) = lay_out("pl-PL", false);
+    assert!(asked.is_empty());
+    assert_eq!(off, without_file);
+}
