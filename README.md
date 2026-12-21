@@ -96,20 +96,24 @@ own page cache).
   a link without words is none, a `NoteRef` inside a link (a raised mark) makes it none, and
   `Target`s place nothing. Links and notes change no line. Tables (`TableStart` to `TableEnd`,
   with `Typesetting::tables`): the cells are kept until the table ends and measured (the widest
-  word and the paragraphs on one line); the columns take their widest widths if they fit the
-  page, else their narrowest and a share of the rest, else their narrowest squeezed by up to a
-  fifth; a table that still does not fit is laid out as a list, each cell under the words of its
-  column's header (repeated lines, `Page::repeats`). A row is as tall as its tallest cell and
-  goes to the next page whole unless it is taller than a page (then it is cut between lines); a
-  cell spanning rows has its words in its first row; each cell gets a box (`Page::cells`,
-  `PageCell`: drawn as a thin frame, without its top rule where it goes on a box above and
-  without its bottom rule where a box of the same page goes on it); the header rows (the first
-  rows of header cells, at most three, within a third of the page) go on a page only with room
-  for a row under them and come again at the top of every page the table goes on to; a heading
-  before a table goes with its first row. The cells kept are bounded (`MAX_TABLE_WORDS`, `MAX_TABLE_TEXT`,
-  `MAX_TABLE_CELLS`, `MAX_TABLE_COLUMNS`): past them the rows kept are laid out and the rest of
-  the table follows by their columns, and a first row past them makes the table paragraphs, one
-  a cell (as with `tables` off). `Paginated` pairs a source with it as a
+  word, or with hyphenation the widest piece of a word between its break points, and the
+  paragraphs on one line); the columns take their widest widths if they fit the page, else their
+  narrowest and a share of the rest, else their narrowest squeezed by up to three quarters; a
+  table that still does not fit is laid out as a list, each cell beside the words of its
+  column's header (repeated lines, `Page::repeats`; one header row over every cell of the first
+  row shows as its labels instead of a box of its own). A row is as tall as its tallest cell and
+  goes to the next page whole unless it is taller than a page (then it is cut between lines, and
+  the next page starts after the last word of this one); a cell spanning rows has its words in
+  its first row; each cell gets a box (`Page::cells`, `PageCell`: drawn as a thin frame, without
+  its top rule where it goes on a box above and without its bottom rule where a box of the next
+  row of the same page goes on it, never a header box); the header rows (the first rows of
+  header cells, at most three, within a third of the page) go on a page only with the first row
+  under them and come again at the top of every page the table goes on to; a heading before a
+  table goes with its first row. The cells kept are bounded (`MAX_TABLE_WORDS`,
+  `MAX_TABLE_TEXT`, `MAX_TABLE_CELLS`, `MAX_TABLE_COLUMNS`, and 4 KiB of the addresses of links):
+  past them the rows kept are laid out and the rest of the table follows by their columns (the
+  rest of a row cut there in boxes on its first part), and a first row past them makes the
+  table paragraphs, one a cell (as with `tables` off); words of another file end a table. `Paginated` pairs a source with it as a
   `ContentParser`. Every format goes through it; the formats themselves are read by the
   `TextSource`, `MarkdownSource`, `Fb2Source` and `HtmlSource` of paperust-formats.
 - `ContentParser`: the trait of a book parser, resumable in batches: `parse_pages` with a page
@@ -154,8 +158,10 @@ own page cache).
   (a 64-bit hash of each id with its page; the source sends only the ids something refers to)
   and at most 32 anchors waiting for their page. A table being read keeps at most
   `MAX_TABLE_WORDS` (512) words of `MAX_TABLE_TEXT` (6 KiB) in `MAX_TABLE_CELLS` (256) cells
-  and `MAX_TABLE_COLUMNS` (64) columns, with their marks (about 16 KiB at most), and its header
-  rows laid out once to repeat them. A word in the block keeps its position in 6
+  and `MAX_TABLE_COLUMNS` (64) columns, with their marks, in buffers reserved once while it is
+  read (23 KiB: 768 marks of 16 bytes, the text, 256 cells of 20 bytes), and the targets of its
+  links and notes (at most one a word, with 4 KiB of addresses), and its header rows laid out
+  once to repeat them. A word in the block keeps its position in 6
   bytes of padding it had anyway: the block takes no more memory. A reference to a note is a
   bit of the word and 24 bytes in its block until its line is laid out, and 16 on its page (a
   page without references pays nothing more); a word in a link is two bits of the word, its link
