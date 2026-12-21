@@ -157,7 +157,7 @@ struct Word {
     /// a line end, or because it is wider than the line, keep the position of the word.
     spine: u16,
     byte: u32,
-    /// [`HYPHEN_AFTER`], [`GLUED`], [`SMALL_CAPS`], [`JOINED`], [`NOTE`], [`LINK`], the size step in four bits
+    /// [`HYPHEN_AFTER`], [`GLUED`], [`SMALL_CAPS`], [`JOINED`], [`NOTE`], [`LINK`], [`PIECE`], the size step in four bits
     /// ([`SIZE_SHIFT`]), the style in two ([`STYLE_SHIFT`]) and the baseline in two
     /// ([`BASELINE_SHIFT`]), in two bytes so that a word takes no more room (32 bytes).
     flags: u16,
@@ -187,6 +187,9 @@ const NOTE: u16 = 1 << 12;
 const LINK: u16 = 1 << 13;
 /// The word is the first of its link: of a word split into pieces, the first piece.
 const LINK_START: u16 = 1 << 14;
+/// A piece of a word wider than a line in a cell, split before the layout
+/// ([`ParsedText::in_cell`]): not split again at a line end.
+const PIECE: u16 = 1 << 15;
 
 impl Word {
     fn new(text: Vec<u8>, face: Face, pos: SourcePos) -> Self {
@@ -358,6 +361,9 @@ pub struct ParsedText {
     /// laid out ([`Typesetting::indent_box`]).
     indent: i32,
     hyphenation: bool,
+    /// The pieces of a word wider than a line are not split again at line ends
+    /// ([`Self::in_cell`]).
+    in_cell: bool,
     /// Right to left, as the source said ([`Direction::Rtl`]).
     rtl: bool,
     /// Left to right, as the source said ([`Direction::Ltr`]): the first strong letter does
@@ -397,6 +403,7 @@ impl ParsedText {
             indent_applied: false,
             indent: 0,
             hyphenation,
+            in_cell: false,
             rtl,
             ltr: false,
             level: None,
@@ -433,6 +440,16 @@ impl ParsedText {
     /// indent; `None` keeps the setting's.
     pub fn with_indent(mut self, indent: Option<u16>) -> Self {
         self.indent_pixels = indent;
+        self
+    }
+
+    /// The block is a cell of a table, whose column may be narrower than many words: the pieces
+    /// a word wider than a line is split into, each as wide as a line takes, are not split again
+    /// at the ends of lines, which would leave pieces of pieces ("ин-", then "ци- ди-"); a piece
+    /// that no break point makes narrow enough is cut at the last letter that fits, so no word
+    /// runs over into the next column.
+    pub(crate) fn in_cell(mut self) -> Self {
+        self.in_cell = true;
         self
     }
 
@@ -771,7 +788,7 @@ impl ParsedText {
         if self.typesetting.indent_box {
             self.apply_indentation(context.measure);
         }
-        if self.hyphenation && !self.pre_split_oversized_words(context, page_width, should_abort) {
+        if (self.hyphenation || self.in_cell) && !self.pre_split_oversized_words(context, page_width, should_abort) {
             return false;
         }
 
@@ -827,6 +844,7 @@ impl ParsedText {
                 .with_indent(self.indent_pixels);
             window.indent_applied = self.indent_applied;
             window.indent = self.indent;
+            window.in_cell = self.in_cell;
             window.lines_out = self.lines_out;
             window.ltr = self.ltr;
             window.size = self.size;
@@ -984,7 +1002,7 @@ impl ParsedText {
         level: u8,
         contexts: &mut Option<Vec<Context>>,
     ) -> bool {
-        if !self.hyphenation {
+        if !self.hyphenation || self.words[index].flags & PIECE != 0 {
             return false;
         }
         let (word, style) = {
@@ -1316,7 +1334,8 @@ impl ParsedText {
     }
 
     /// Splits words wider than the page into pieces that fit: at their soft hyphens if they have
-    /// any, otherwise at hyphenation points, falling back to arbitrary points.
+    /// any, otherwise at hyphenation points; in a cell, at the last letter that fits when no point
+    /// does ([`Self::in_cell`]).
     fn pre_split_oversized_words(
         &mut self,
         context: &LayoutContext,
@@ -1336,6 +1355,31 @@ impl ParsedText {
         // The first piece of the first word goes on the first line, after the indent box.
         let first_width = page_width - self.indent;
         let width_of = |index: usize, pieces: usize| if index == 0 && pieces == 0 { first_width } else { page_width };
+        // In a cell, a piece no break point makes narrow enough is cut at the last letter that
+        // fits: a column may be narrower than the widest piece of a word ([`Self::in_cell`]).
+        let in_cell = self.in_cell;
+        let cut = |rest: &[u8], fragments: &mut Vec<Vec<u8>>, index: usize, style: Face| {
+            let mut start = 0;
+            while start < rest.len() {
+                let width = width_of(index, fragments.len());
+                let tail = &rest[start..];
+                if !in_cell || fits(tail, style, width) {
+                    fragments.push(tail.to_vec());
+                    return;
+                }
+                let ends: Vec<usize> = (1..tail.len()).filter(|&end| tail[end] & 0xC0 != 0x80).collect();
+                let end = rightmost_fit(
+                    tail,
+                    ends.len(),
+                    |i| fits(&tail[..ends[i]], style, width),
+                    |i| fits(&tail[..ends[i]], style, width).then_some(ends[i]),
+                )
+                .or_else(|| ends.first().copied())
+                .unwrap_or(tail.len());
+                fragments.push(tail[..end].to_vec());
+                start += end;
+            }
+        };
         let mut index = 0;
         let mut visited = 0usize;
         while index < self.words.len() {
@@ -1355,8 +1399,9 @@ impl ParsedText {
 
             let mut fragments: Vec<Vec<u8>> = Vec::new();
             if soft_hyphen_positions(&word).is_empty() {
-                // Patterns need the whole word, so the break points are computed once.
-                let breaks = context.hyphenator.break_offsets(&word, true);
+                // Patterns need the whole word, so the break points are computed once. (A cell
+                // without hyphenation cuts its words at letters only.)
+                let breaks = if self.hyphenation { context.hyphenator.break_offsets(&word, true) } else { Vec::new() };
                 if !breaks.is_empty() {
                     let mut start = 0;
                     loop {
@@ -1382,12 +1427,14 @@ impl ParsedText {
                             },
                         );
                         let Some((piece, offset)) = best else {
-                            fragments.push(remaining.to_vec());
+                            cut(remaining, &mut fragments, index, style);
                             break;
                         };
                         fragments.push(piece);
                         start = offset;
                     }
+                } else {
+                    cut(&word, &mut fragments, index, style);
                 }
             } else {
                 let mut remaining = word.clone();
@@ -1433,8 +1480,11 @@ impl ParsedText {
             if let Some(first) = fragments.next() {
                 self.words[index].text = first;
             }
+            let piece_flag = if self.in_cell && count > 1 { PIECE } else { 0 };
+            self.words[index].flags |= piece_flag;
             for (offset, text) in fragments.enumerate() {
                 let mut piece = self.words[index].piece(text);
+                piece.flags |= piece_flag;
                 if offset + 2 == count {
                     self.words[index].pass_note(&mut piece);
                 }

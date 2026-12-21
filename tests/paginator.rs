@@ -180,7 +180,14 @@ fn assert_starts(events: &[Owned], pages: &[Page]) -> Vec<(SourcePos, usize)> {
                     panic!("page {index}: {text} where {:?} is", content.get(next))
                 };
                 if std::mem::take(&mut first) {
-                    assert_eq!(page.start, *pos, "page {index} starts with {text} of {word}");
+                    if partial.is_empty() {
+                        assert_eq!(page.start, *pos, "page {index} starts with {text} of {word}");
+                    } else {
+                        // The rest of a word cut by the page starts it at the word, or within it
+                        // after the cut of a row.
+                        let end = SourcePos::new(pos.spine, pos.byte + word.len() as u32);
+                        assert!(*pos <= page.start && page.start <= end, "page {index} starts in {word}");
+                    }
                 }
                 let whole = format!("{partial}{text}");
                 if whole == *word {
@@ -2015,11 +2022,11 @@ fn script_words(events: &[Owned]) -> Vec<String> {
         .collect()
 }
 
-/// Every word of the script once on the pages, in order, and every page at its first word
-/// that is not repeated, the starts never going back.
+/// Every word of the script once on the pages, in order (a word cut at its column, in pieces),
+/// and every page at its first word that is not repeated, the starts never going back.
 fn assert_table_pages(events: &[Owned], pages: &[Page]) {
-    let shown: Vec<String> = shown_words(pages).into_iter().map(|(word, _)| word).collect();
-    assert_eq!(shown, script_words(events));
+    let shown: String = shown_words(pages).into_iter().map(|(word, _)| word).collect();
+    assert_eq!(shown, script_words(events).concat());
     assert_starts(events, &pages.iter().map(without_repeats).collect::<Vec<_>>());
 }
 
@@ -2242,6 +2249,38 @@ fn the_addresses_of_links_in_a_table_are_bounded() {
     words.sort();
     assert_eq!(shown, words);
     assert_eq!(pages.iter().map(|page| page.links.len()).sum::<usize>(), 300);
+}
+
+/// A word wider than its column is cut into pieces as wide as the column takes, which are not
+/// cut again at the ends of lines.
+#[test]
+fn a_word_wider_than_its_column_is_cut_once() {
+    let cell = "a representation of internationalization";
+    let mut events = vec![Owned::Language("en")];
+    events.extend(table(&[vec![cell.to_string(); 4]], false));
+    let pages = paginate(events, LayoutSettings { hyphenation: true, viewport_width: 88, ..table_config() }, 0);
+    // Cut again at a line end, "representation" was "a repre-", "sen-", "tation of".
+    assert_eq!(
+        framed_lines(&pages)[..6],
+        ["5,3: a", "5,23: represen-", "5,43: tation of", "5,63: interna-", "5,83: tional-", "5,103: ization"]
+    );
+}
+
+/// A word wider than its squeezed column, without hyphenation, is cut where the column ends: it
+/// does not run into the next.
+#[test]
+fn a_word_without_breaks_is_cut_at_its_column() {
+    let mut events = vec![Owned::Language("en")];
+    events.extend(table(&[vec!["ab zzzzzzzzzzzzz".to_string(); 4]], false));
+    let pages = paginate(events, table_config(), 0);
+    let narrowest = pages[0].cells.iter().map(|cell| i32::from(cell.width)).min().unwrap_or(0);
+    assert!(pages[0].cells.len() == 4 && narrowest < 13 * 8, "a grid of squeezed columns");
+    let lines = framed_lines(&pages);
+    assert!(lines.contains(&"5,23: zzzzzz".to_string()), "{lines:?}");
+    for line in lines.iter().filter(|line| *line != "--") {
+        let text = line.split(": ").nth(1).unwrap_or("");
+        assert!(8 * text.chars().count() as i32 <= narrowest, "{line} in {narrowest}");
+    }
 }
 
 /// A table of `rows` rows of two cells under a header row.

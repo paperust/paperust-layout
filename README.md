@@ -98,8 +98,10 @@ own page cache).
   with `Typesetting::tables`): the cells are kept until the table ends and measured (the widest
   word, or with hyphenation the widest piece of a word between its break points, and the
   paragraphs on one line); the columns take their widest widths if they fit the page, else their
-  narrowest and a share of the rest, else their narrowest squeezed by up to three quarters; a
-  table that still does not fit is laid out as a list, each cell beside the words of its
+  narrowest and a share of the rest, else their narrowest squeezed by up to three quarters (a
+  word wider than its column is cut once into pieces as wide as it takes, at its break points
+  with hyphenation, else, or when none fits, at the last letter that fits); a table that still
+  does not fit is laid out as a list, each cell beside the words of its
   column's header (repeated lines, `Page::repeats`; one header row over every cell of the first
   row shows as its labels instead of a box of its own). A row is as tall as its tallest cell and
   goes to the next page whole unless it is taller than a page (then it is cut between lines, and
