@@ -1119,7 +1119,7 @@ impl ParsedText {
 
         let mut words = Vec::with_capacity(word_count);
         // The words marked as references, by the index of their last piece shown, and the words
-        // in links, by the indexes of their pieces.
+        // in links, by the indexes of their pieces (only those: most lines have none).
         let (mut marked, mut linked) = (Vec::new(), Vec::new());
         if self.rtl {
             let mut x = page_width - indent;
@@ -1132,7 +1132,9 @@ impl ParsedText {
                 let (first, link) = (words.len(), word.flags);
                 push_shown(&mut words, measure, word.into_shown(), x, face, false, page_width);
                 marked.extend(note.map(|pos| (words.len() - 1, pos)));
-                linked.push((first, words.len() - 1, link));
+                if link & (LINK | LINK_START) != 0 {
+                    linked.push((first, words.len() - 1, link));
+                }
                 x -= gap_after(index);
             }
         } else {
@@ -1147,7 +1149,9 @@ impl ParsedText {
                 let (first, link) = (words.len(), word.flags);
                 push_shown(&mut words, measure, word.into_shown(), x, face, false, page_width);
                 marked.extend(note.map(|pos| (words.len() - 1, pos)));
-                linked.push((first, words.len() - 1, link));
+                if link & (LINK | LINK_START) != 0 {
+                    linked.push((first, words.len() - 1, link));
+                }
                 x += i32::from(line_widths[index]) + gap_after(index);
             }
         }
@@ -1159,7 +1163,8 @@ impl ParsedText {
 
     /// The marks of a line: the notes of the words `marked` (the index of the word shown last of
     /// each, and its position) and the links of the words `linked` (the indexes of the first and
-    /// last piece shown of each word of the line, and its flags), the words of one link next to
+    /// last piece shown of each word of the line in a link, and its flags; the other words are
+    /// left out, so that a line without links allocates nothing), the words of one link next to
     /// each other in one run.
     fn line_marks(
         &mut self,
@@ -1171,18 +1176,16 @@ impl ParsedText {
             .filter_map(|(word, pos)| Some((u16::try_from(word).ok()?, self.take_note(pos)?)))
             .collect();
         let mut links: Vec<(u16, u16, LinkTarget)> = Vec::new();
-        let mut run_open = false;
         for (first, last, flags) in linked {
             let target = self.link_of(flags);
             let (Some(target), Ok(first), Ok(last)) = (target, u16::try_from(first), u16::try_from(last)) else {
-                run_open = false;
                 continue;
             };
+            // A word of the link before goes on its run if it follows the run's last word.
             match links.last_mut() {
-                Some((_, end, _)) if run_open && flags & LINK_START == 0 => *end = last,
+                Some((_, end, _)) if flags & LINK_START == 0 && end.checked_add(1) == Some(first) => *end = last,
                 _ => links.push((first, last, target)),
             }
-            run_open = true;
         }
         (!notes.is_empty() || !links.is_empty()).then(|| Box::new(LineMarks { notes, links }))
     }
@@ -1303,7 +1306,9 @@ impl ParsedText {
             } else {
                 word.flags
             };
-            linked.push((first, words.len() - 1, flags & (LINK | LINK_START)));
+            if flags & (LINK | LINK_START) != 0 {
+                linked.push((first, words.len() - 1, flags & (LINK | LINK_START)));
+            }
         }
         let mut info = info;
         info.marks = self.line_marks(marked, linked);
