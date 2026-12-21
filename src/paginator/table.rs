@@ -8,8 +8,10 @@
 //!   alone; a cell that spans columns adds what they lack, shared out evenly. If the widest
 //!   widths fit the page the columns take them; if only the narrowest do, each column gets its
 //!   narrowest width and a share of the rest by what it lacks of its widest; if the narrowest
-//!   widths pass the page by at most three quarters, they are squeezed to it (the line breaking
-//!   then splits the words that do not fit); otherwise, or when the columns would be narrower
+//!   widths pass the page by at most three quarters, they are squeezed to it (a word wider than
+//!   its column is cut once into pieces as wide as it takes, at its break points with
+//!   hyphenation, else, or when none fits, at the last letter that fits:
+//!   [`ParsedText::in_cell`]); otherwise, or when the columns would be narrower
 //!   than a line and a half each, the table is laid out as a **list** (below).
 //! - **Rows.** A row is as tall as its tallest cell; it goes to the next page whole, unless it
 //!   is taller than a page, when it is cut between lines (each cell's lines that fit stay, the
