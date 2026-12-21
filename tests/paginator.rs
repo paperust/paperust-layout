@@ -2148,6 +2148,102 @@ fn a_header_row_is_never_alone_at_the_bottom_of_a_page() {
     }
 }
 
+/// The header row goes with the first row under it, though that row is taller than the rest
+/// of the page: the two move to the next page together.
+#[test]
+fn a_header_row_goes_with_a_tall_first_row() {
+    let tall = format!("start {}", "w ".repeat(40));
+    for lines in 0..10 {
+        let mut events = paragraphs(&[lines.max(1)][..usize::from(lines > 0)]);
+        events.extend(table(&cells(&[&["Head", "Also"], &[&tall, "more"], &["body", "more"]]), true));
+        let pages = paginate(events.clone(), table_config(), 0);
+        assert_table_pages(&events, &pages);
+        let shown = shown_words(&pages);
+        let page_of = |word: &str| shown.iter().find(|(shown, _)| shown == word).map(|(_, page)| *page);
+        assert_eq!(page_of("Head"), page_of("start"), "{lines} lines before");
+    }
+}
+
+/// A row taller than a page goes on under the repeated header row, whose boxes keep their
+/// bottom rule; the place of a word of a later cell shown on the first page stays there.
+#[test]
+fn a_row_cut_by_a_page_keeps_the_header_closed_and_its_places() {
+    let long = "word ".repeat(60);
+    let events = table(&cells(&[&["H1", "H2"], &[&long, "target"], &["b", "c"]]), true);
+    let pages = paginate(events.clone(), table_config(), 0);
+    assert!(pages.len() > 1);
+    // On the second page: the header again, closed, then the rest of the row in open boxes.
+    let second = &pages[1].cells;
+    assert!(second[..2].iter().all(|cell| !cell.open_top && !cell.open_bottom), "{second:?}");
+    assert!(second[2..4].iter().all(|cell| cell.open_top), "{second:?}");
+    // "target" shows on the first page, and its place is there.
+    let (content, _) = positions(&events);
+    let target = content
+        .iter()
+        .find_map(|content| match content {
+            Content::Word(word, pos) if word == "target" => Some(*pos),
+            _ => None,
+        })
+        .unwrap();
+    let shown = shown_words(&pages);
+    let page = shown.iter().find(|(word, _)| word == "target").unwrap().1;
+    let holding = pages.partition_point(|page| page.start <= target).saturating_sub(1);
+    assert_eq!((page, holding), (0, 0));
+    assert!(pages.windows(2).all(|pair| pair[0].start <= pair[1].start));
+}
+
+/// A cell spanning two columns and two rows: the two boxes under it go on it.
+#[test]
+fn boxes_under_a_cell_spanning_columns_and_rows_go_on_it() {
+    let mut events = vec![Owned::TableStart, Owned::RowStart, Owned::CellStart(Cell::DATA.spanning(2, 2))];
+    events.extend([Owned::Run("big".into(), InlineStyle::REGULAR), Owned::CellEnd]);
+    events.extend([Owned::CellStart(Cell::DATA), Owned::Run("x".into(), InlineStyle::REGULAR), Owned::CellEnd]);
+    events.extend([Owned::RowEnd, Owned::RowStart, Owned::CellStart(Cell::DATA)]);
+    events.extend([Owned::Run("y".into(), InlineStyle::REGULAR), Owned::CellEnd, Owned::RowEnd, Owned::TableEnd]);
+    let pages = paginate(events.clone(), table_config(), 0);
+    assert_table_pages(&events, &pages);
+    let boxes: Vec<(i16, bool, bool)> =
+        pages[0].cells.iter().map(|cell| (cell.y, cell.open_top, cell.open_bottom)).collect();
+    assert_eq!(boxes, [(0, false, true), (0, false, false), (25, true, false), (25, true, false), (25, false, false)]);
+}
+
+/// With hyphenation a column may be as narrow as the widest piece of its words: a table of
+/// long words stays a table where without it it is a list.
+#[test]
+fn hyphenation_lets_columns_of_long_words_stay_columns() {
+    let words = ["representation", "internationalization", "characteristically", "understanding", "communication"];
+    let row: Vec<String> = words.iter().map(|word| word.to_string()).collect();
+    let mut events = vec![Owned::Language("en")];
+    events.extend(table(&[row.clone(), row], false));
+    for (hyphenation, list) in [(false, true), (true, false)] {
+        let pages = paginate(events.clone(), LayoutSettings { hyphenation, ..table_config() }, 0);
+        // A list has a box as wide as the page for every cell.
+        let boxes: Vec<u16> = pages.iter().flat_map(|page| page.cells.iter().map(|cell| cell.width)).collect();
+        assert_eq!(boxes.len(), 10);
+        assert_eq!(boxes.iter().all(|width| *width == 240), list, "hyphenation {hyphenation}: {boxes:?}");
+    }
+}
+
+/// A cell of words each linked out of the book to an address of its own: the addresses kept
+/// are bounded like the words, and every word shows once, with its link.
+#[test]
+fn the_addresses_of_links_in_a_table_are_bounded() {
+    let mut events = vec![Owned::TableStart, Owned::RowStart, Owned::CellStart(Cell::DATA)];
+    for word in 0..300 {
+        events.push(Owned::LinkOut(format!("https://example.com/{word:04}/{}", "x".repeat(170)).leak()));
+        events.push(Owned::Run(format!("w{word} "), InlineStyle::REGULAR));
+        events.push(Owned::LinkEnd);
+    }
+    events.extend([Owned::CellEnd, Owned::RowEnd, Owned::TableEnd]);
+    let pages = paginate(events.clone(), table_config(), 0);
+    let mut shown: Vec<String> = shown_words(&pages).into_iter().map(|(word, _)| word).collect();
+    let mut words = script_words(&events);
+    shown.sort();
+    words.sort();
+    assert_eq!(shown, words);
+    assert_eq!(pages.iter().map(|page| page.links.len()).sum::<usize>(), 300);
+}
+
 /// A table of `rows` rows of two cells under a header row.
 fn long_table(rows: usize) -> Vec<Owned> {
     let mut all = vec![vec!["Name".to_string(), "Value".to_string()]];
@@ -2185,15 +2281,18 @@ fn a_table_too_wide_for_the_page_is_a_list_under_the_words_of_its_header() {
     let mut events = table(&[header, row.clone(), row], true);
     events.extend(paragraph("after"));
     let pages = paginate(events.clone(), table_config(), 0);
-    assert_table_pages(&events, &pages);
+    // The header row shows as the labels of the first row, once, then as repeated labels.
+    let mut shown: Vec<String> = shown_words(&pages).into_iter().map(|(word, _)| word).collect();
+    let mut words = script_words(&events);
+    shown.sort();
+    words.sort();
+    assert_eq!(shown, words);
+    assert!(pages.windows(2).all(|pair| pair[0].start <= pair[1].start));
     let lines = framed_lines(&pages);
-    // The header row once, line under line, then each cell beside its label.
-    assert_eq!(lines[0], "5,3: Header0");
-    assert_eq!(lines[7], "5,143: Header7");
-    assert_eq!(lines[8..10], ["*5,175: Header0", "70,175: value0"]);
-    assert!(lines.iter().any(|line| line.ends_with(": value0") && !line.starts_with('*')));
+    assert_eq!(lines[..4], ["5,3: Header0", "70,3: value0", "5,28: Header1", "70,28: value1"]);
+    assert_eq!(lines[17..19], ["*5,35: Header0", "70,35: value0"]);
     let labels = pages.iter().map(|page| page.repeats.len()).sum::<usize>();
-    assert_eq!(labels, 16, "a label for every cell");
+    assert_eq!(labels, 8, "a label repeated for every cell of the second row");
     for batch in [1, 2] {
         assert_eq!(paginate(events.clone(), table_config(), batch), pages);
     }

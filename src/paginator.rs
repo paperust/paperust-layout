@@ -1454,6 +1454,11 @@ impl Paginator {
             Event::CellEnd => table.end_cell(),
             Event::RowEnd => table.end_row(),
             Event::TableEnd => self.end_table(),
+            // A table is in one file of the book: words of another end it.
+            Event::Run { .. } | Event::Marker { .. } if !table.holds(pos) => {
+                self.end_table();
+                return false;
+            }
             Event::Run { text, style, glue } => {
                 debug_assert!(text.len() <= MAX_RUN_BYTES, "a run of {} bytes", text.len());
                 self.run.clear();
