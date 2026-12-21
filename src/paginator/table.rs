@@ -900,7 +900,15 @@ impl Paginator {
             let shared = row.boxed && table.framed_on == Some(batch.total) && self.sheet.y >= RULE;
             let top = if shared { self.sheet.y - RULE } else { self.sheet.y };
             let has_content = self.sheet.page.elements.len() > self.sheet.page.repeats.len();
-            if top + height <= viewport {
+            // A header row goes on a page only with room for a row of the table under the header
+            // rows still to come.
+            let after = if row.header && table.header_rows > 0 {
+                let rows_after = table.header_rows as i32 - table.header.len() as i32 + 1;
+                rows_after.max(1) * (batch.line_height + frame - RULE)
+            } else {
+                0
+            };
+            if top + height + after <= viewport || (row.header && !has_content && top + height <= viewport) {
                 self.put_row(&row, top, content + frame, batch);
                 table.framed_on = row.boxed.then_some(batch.total);
                 table.first = false;
@@ -963,12 +971,24 @@ impl Paginator {
         let (inset_x, inset_y) = if row.boxed { (RULE + PAD_X, RULE + PAD_Y) } else { (0, 0) };
         for piece in &row.pieces {
             if row.boxed {
+                let (x, y, width) = (piece.x as i16, top as i16, piece.width.max(0) as u16);
+                if piece.open_top {
+                    // The box it goes on, right above it on this page, loses its bottom rule.
+                    let above = self.sheet.page.cells.iter_mut().rev().find(|cell| {
+                        cell.x == x && cell.width == width && i32::from(cell.y) + i32::from(cell.height) - RULE == top
+                    });
+                    if let Some(above) = above {
+                        above.open_bottom = true;
+                    }
+                }
+                let height = height.max(0) as u16;
                 self.sheet.page.cells.push(PageCell {
-                    x: piece.x as i16,
-                    y: top as i16,
-                    width: piece.width.max(0) as u16,
-                    height: height.max(0) as u16,
+                    x,
+                    y,
+                    width,
+                    height,
                     open_top: piece.open_top,
+                    open_bottom: false,
                 });
             }
             for cell_line in &piece.lines {

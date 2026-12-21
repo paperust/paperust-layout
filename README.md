@@ -102,10 +102,11 @@ own page cache).
   column's header (repeated lines, `Page::repeats`). A row is as tall as its tallest cell and
   goes to the next page whole unless it is taller than a page (then it is cut between lines); a
   cell spanning rows has its words in its first row; each cell gets a box (`Page::cells`,
-  `PageCell`: drawn as a thin frame, without its top rule where it goes on a box above); the
-  header rows (the first rows of header cells, at most three, within a third of the page) come
-  again at the top of every page the table goes on to; a heading before a table goes with its
-  first row. The cells kept are bounded (`MAX_TABLE_WORDS`, `MAX_TABLE_TEXT`,
+  `PageCell`: drawn as a thin frame, without its top rule where it goes on a box above and
+  without its bottom rule where a box of the same page goes on it); the header rows (the first
+  rows of header cells, at most three, within a third of the page) go on a page only with room
+  for a row under them and come again at the top of every page the table goes on to; a heading
+  before a table goes with its first row. The cells kept are bounded (`MAX_TABLE_WORDS`, `MAX_TABLE_TEXT`,
   `MAX_TABLE_CELLS`, `MAX_TABLE_COLUMNS`): past them the rows kept are laid out and the rest of
   the table follows by their columns, and a first row past them makes the table paragraphs, one
   a cell (as with `tables` off). `Paginated` pairs a source with it as a

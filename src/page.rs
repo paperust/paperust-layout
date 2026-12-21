@@ -119,7 +119,8 @@ pub struct PageLink {
 /// frame: its left and top rule at `x` and `y`, its right and bottom rule at `x + width - 1` and
 /// `y + height - 1` (the rules of cells next to each other fall on the same pixels). `open_top`:
 /// the box goes on a box above it (a cell that a page break or a row of a cell that spans rows
-/// cuts), so its top rule is not drawn.
+/// cuts), so its top rule is not drawn; `open_bottom`: a box on the same page goes on it, so its
+/// bottom rule is not drawn either.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageCell {
     pub x: i16,
@@ -127,6 +128,7 @@ pub struct PageCell {
     pub width: u16,
     pub height: u16,
     pub open_top: bool,
+    pub open_bottom: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
