@@ -115,6 +115,20 @@ pub struct PageLink {
     pub target: LinkTarget,
 }
 
+/// The box of a cell of a table on a page ([`paperust_doc::Event::CellStart`]), drawn as a thin
+/// frame: its left and top rule at `x` and `y`, its right and bottom rule at `x + width - 1` and
+/// `y + height - 1` (the rules of cells next to each other fall on the same pixels). `open_top`:
+/// the box goes on a box above it (a cell that a page break or a row of a cell that spans rows
+/// cuts), so its top rule is not drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageCell {
+    pub x: i16,
+    pub y: i16,
+    pub width: u16,
+    pub height: u16,
+    pub open_top: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PageElement {
     Line {
@@ -149,11 +163,19 @@ pub struct Page {
     pub notes: Vec<PageNote>,
     /// The words of the page in links, in the order of the lines and their words.
     pub links: Vec<PageLink>,
+    /// The boxes of the cells of tables on the page, in the order of their rows and cells.
+    pub cells: Vec<PageCell>,
+    /// The lines ([`Page::elements`], in their order) that repeat words shown before: the header
+    /// row of a table again at the top of a page it goes on to, and the labels of a table laid
+    /// out as a list (the words of the header row before the words of each cell). They are no
+    /// words of the source here: a search or a count of the words of a book leaves them out, and
+    /// the page starts at its first other line ([`Page::start`]).
+    pub repeats: Vec<u16>,
 }
 
 impl fmt::Debug for Page {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // As derived, with `notes` and `links` shown only when there are any, so that the debug
+        // As derived, with `notes`, `links`, `cells` and `repeats` shown only when there are any, so that the debug
         // form of the pages without them, which tests hash into digests, is that of before the
         // fields.
         let mut page = f.debug_struct("Page");
@@ -163,6 +185,12 @@ impl fmt::Debug for Page {
         }
         if !self.links.is_empty() {
             page.field("links", &self.links);
+        }
+        if !self.cells.is_empty() {
+            page.field("cells", &self.cells);
+        }
+        if !self.repeats.is_empty() {
+            page.field("repeats", &self.repeats);
         }
         page.finish()
     }

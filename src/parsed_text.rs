@@ -1449,7 +1449,7 @@ impl ParsedText {
 /// The width of a word or a piece of one in its face: at its size, in small capitals by runs
 /// of their sizes. `dir`: measured as a run of that direction ([`TextMeasure::run_width`]), or
 /// as a word ([`TextMeasure::text_width`]).
-fn run_width(measure: &dyn TextMeasure, text: &[u8], face: Face, dir: Option<Dir>) -> i32 {
+pub(crate) fn run_width(measure: &dyn TextMeasure, text: &[u8], face: Face, dir: Option<Dir>) -> i32 {
     let at_size = sized(measure, face.size);
     let width = |measure: &dyn TextMeasure, text: &[u8]| match dir {
         Some(dir) => measure.run_width(text, face.style, dir),

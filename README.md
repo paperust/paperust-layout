@@ -94,7 +94,21 @@ own page cache).
   the line, of the first and last word of the run of one link, and its `LinkTarget`, an id of a
   file, the start of a file, or a URL out of the book); a word cut by two links is in the second,
   a link without words is none, a `NoteRef` inside a link (a raised mark) makes it none, and
-  `Target`s place nothing. Links and notes change no line. `Paginated` pairs a source with it as a
+  `Target`s place nothing. Links and notes change no line. Tables (`TableStart` to `TableEnd`,
+  with `Typesetting::tables`): the cells are kept until the table ends and measured (the widest
+  word and the paragraphs on one line); the columns take their widest widths if they fit the
+  page, else their narrowest and a share of the rest, else their narrowest squeezed by up to a
+  fifth; a table that still does not fit is laid out as a list, each cell under the words of its
+  column's header (repeated lines, `Page::repeats`). A row is as tall as its tallest cell and
+  goes to the next page whole unless it is taller than a page (then it is cut between lines); a
+  cell spanning rows has its words in its first row; each cell gets a box (`Page::cells`,
+  `PageCell`: drawn as a thin frame, without its top rule where it goes on a box above); the
+  header rows (the first rows of header cells, at most three, within a third of the page) come
+  again at the top of every page the table goes on to; a heading before a table goes with its
+  first row. The cells kept are bounded (`MAX_TABLE_WORDS`, `MAX_TABLE_TEXT`,
+  `MAX_TABLE_CELLS`, `MAX_TABLE_COLUMNS`): past them the rows kept are laid out and the rest of
+  the table follows by their columns, and a first row past them makes the table paragraphs, one
+  a cell (as with `tables` off). `Paginated` pairs a source with it as a
   `ContentParser`. Every format goes through it; the formats themselves are read by the
   `TextSource`, `MarkdownSource`, `Fb2Source` and `HtmlSource` of paperust-formats.
 - `ContentParser`: the trait of a book parser, resumable in batches: `parse_pages` with a page
@@ -117,7 +131,8 @@ own page cache).
   of levels 1 and 2 up to two and one sizes up, limited by the largest size of the font; version
   5 also lays out the sizes, line heights, small capitals and raised or lowered runs that the
   source gives, which its parser can turn off) and `joined_runs` (a run with `glue` goes on the
-  word before it, with no space and no line break between them);
+  word before it, with no space and no line break between them), and of version 6 `tables`
+  (tables as rows of cells; off, each cell is a paragraph);
   `Typesetting::shaper` gives the measure and the renderer the same `TextShaper`. `CURRENT`
   (`VERSION_5`) turns every rule on, `VERSION_4` and `VERSION_3` give the pages of those
   versions, and a test can turn one rule off.
@@ -136,7 +151,10 @@ own page cache).
   lines past the page limit of one block (its mark plus one text piece of at most one window of
   `MAX_WORDS_PER_BLOCK` words), the first page of each file of the book, the anchors bound so far
   (a 64-bit hash of each id with its page; the source sends only the ids something refers to)
-  and at most 32 anchors waiting for their page. A word in the block keeps its position in 6
+  and at most 32 anchors waiting for their page. A table being read keeps at most
+  `MAX_TABLE_WORDS` (512) words of `MAX_TABLE_TEXT` (6 KiB) in `MAX_TABLE_CELLS` (256) cells
+  and `MAX_TABLE_COLUMNS` (64) columns, with their marks (about 16 KiB at most), and its header
+  rows laid out once to repeat them. A word in the block keeps its position in 6
   bytes of padding it had anyway: the block takes no more memory. A reference to a note is a
   bit of the word and 24 bytes in its block until its line is laid out, and 16 on its page (a
   page without references pays nothing more); a word in a link is two bits of the word, its link

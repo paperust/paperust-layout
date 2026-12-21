@@ -20,12 +20,12 @@
 //! a handle. [`Event::Anchor`]s are bound to the pages of what follows them
 //! ([`Paginator::anchor_page`]).
 
-use std::cell::Cell;
+use std::cell::Cell as Flag;
 use std::io;
 use std::ops::RangeInclusive;
 
 use paperust_doc::{
-    Align, Baseline, Block, Direction, Event, EventSource, Image, ImageHandle, InlineStyle, Insets, Link,
+    Align, Baseline, Block, Cell, Direction, Event, EventSource, Image, ImageHandle, InlineStyle, Insets, Link,
     MAX_RUN_BYTES, NoteId, Role, SourcePos,
 };
 use paperust_fonts::Style;
@@ -36,6 +36,10 @@ use crate::content::{ContentParser, MAX_SECTIONS, Section, push_title_word};
 use crate::measure::{TextMeasure, sized};
 use crate::page::{BlockStyle, LinkTarget, Page, PageElement, PageLink, PageNote, TextLine};
 use crate::parsed_text::{Face, LayoutContext, LineInfo, MAX_WORDS_PER_BLOCK, ParsedText};
+
+mod table;
+
+pub use table::{MAX_TABLE_CELLS, MAX_TABLE_COLUMNS, MAX_TABLE_TEXT, MAX_TABLE_WORDS};
 
 /// The most heading lines that go to the next page with the block after them
 /// ([`Typesetting::keep_with_next`]): more are text in a heading block, such as a heading left
@@ -105,6 +109,12 @@ enum Step {
     Break,
     /// Emits the last page and ends the document.
     Finish,
+    /// Lays out what the table kept: its complete rows, or all of it once it ended.
+    Table,
+    /// Adds the words of the run (or the marker) to the table.
+    TableWords,
+    /// Starts the cell of the last [`Event::CellStart`] (`Paginator::table_cell`).
+    TableCell,
 }
 
 /// The steps queued, in a ring that needs no heap.
@@ -154,7 +164,8 @@ impl Steps {
 
     /// True if a queued step still needs the run.
     fn need_run(&self) -> bool {
-        (0..self.len).any(|offset| matches!(self.items[self.index(offset)], Step::Words | Step::Marker))
+        (0..self.len)
+            .any(|offset| matches!(self.items[self.index(offset)], Step::Words | Step::Marker | Step::TableWords))
     }
 
     fn clear(&mut self) {
@@ -251,7 +262,7 @@ impl Sheet {
     /// Puts a line or a picture at `pos` on the page; the first one gives the page its start,
     /// never before the start of the page before.
     fn push(&mut self, element: PageElement, pos: SourcePos) {
-        if self.page.elements.is_empty() {
+        if self.page.elements.len() == self.page.repeats.len() {
             self.page.start = pos.max(self.floor);
         }
         if matches!(element, PageElement::Image { .. }) {
@@ -260,9 +271,18 @@ impl Sheet {
         self.page.elements.push(element);
     }
 
+    /// Puts a line that repeats words shown before on the page ([`Page::repeats`]): it gives
+    /// the page no start.
+    fn push_repeat(&mut self, element: PageElement) {
+        if let Ok(index) = u16::try_from(self.page.elements.len()) {
+            self.page.repeats.push(index);
+            self.page.elements.push(element);
+        }
+    }
+
     /// Takes the page to emit, with its start.
     fn take_page(&mut self) -> Page {
-        if self.page.elements.is_empty() {
+        if self.page.elements.len() == self.page.repeats.len() {
             self.page.start = self.last.max(self.floor);
         }
         self.floor = self.page.start;
@@ -397,26 +417,7 @@ impl Batch<'_> {
         let mut placed = Placed { within_limit: true, moved: None };
         if sheet.y + height > self.viewport_height {
             let cut = sheet.cut(info, self.typesetting, height, self.viewport_height);
-            let (tail, y) = (sheet.tail, sheet.y);
-            // The fresh page gets a vector as large as the full one, so that filling it does
-            // not grow it from the few lines carried.
-            let carried = cut.map(|cut| {
-                let elements = &mut sheet.page.elements;
-                let mut carried = Vec::with_capacity(elements.capacity());
-                carried.extend(elements.drain(cut.index()..));
-                // The references and links of the lines carried go with them.
-                let notes = &mut sheet.page.notes;
-                let first = notes.partition_point(|note| usize::from(note.line) < cut.index());
-                let notes = notes.split_off(first);
-                let links = &mut sheet.page.links;
-                let first = links.partition_point(|link| usize::from(link.line) < cut.index());
-                Carried { elements: carried, notes, links: links.split_off(first) }
-            });
-            placed.within_limit = self.complete_page(sheet);
-            if let (Some(cut), Some(carried)) = (cut, carried) {
-                sheet.carry(cut, carried, tail, y);
-                placed.moved = Some(Moved { page: self.total - 1, from: cut.index });
-            }
+            placed = self.next_page(sheet, cut);
         }
         let (index, y) = (sheet.page.elements.len(), sheet.y);
         sheet.push(PageElement::Line { line, x, y: y as i16 }, *info.words.start());
@@ -432,6 +433,31 @@ impl Batch<'_> {
         }
         sheet.note_line(index, info, y, heading);
         sheet.y += height;
+        placed
+    }
+
+    /// Emits the page and starts the next, with the lines from `cut` on, which go to it.
+    fn next_page(&mut self, sheet: &mut Sheet, cut: Option<Cut>) -> Placed {
+        let (tail, y) = (sheet.tail, sheet.y);
+        // The fresh page gets a vector as large as the full one, so that filling it does not grow
+        // it from the few lines carried.
+        let carried = cut.map(|cut| {
+            let elements = &mut sheet.page.elements;
+            let mut carried = Vec::with_capacity(elements.capacity());
+            carried.extend(elements.drain(cut.index()..));
+            // The references and links of the lines carried go with them.
+            let notes = &mut sheet.page.notes;
+            let first = notes.partition_point(|note| usize::from(note.line) < cut.index());
+            let notes = notes.split_off(first);
+            let links = &mut sheet.page.links;
+            let first = links.partition_point(|link| usize::from(link.line) < cut.index());
+            Carried { elements: carried, notes, links: links.split_off(first) }
+        });
+        let mut placed = Placed { within_limit: self.complete_page(sheet), moved: None };
+        if let (Some(cut), Some(carried)) = (cut, carried) {
+            sheet.carry(cut, carried, tail, y);
+            placed.moved = Some(Moved { page: self.total - 1, from: cut.index });
+        }
         placed
     }
 
@@ -553,7 +579,7 @@ fn drain(
     should_abort: &mut dyn FnMut() -> bool,
 ) -> Drained {
     let Placing { sheet, batch, x, heading, size, line_scale, first_page, mut anchors, chapters } = placing;
-    let within_limit = Cell::new(true);
+    let within_limit = Flag::new(true);
     let mut place = |line: TextLine, info: LineInfo, overflow: &mut Vec<SpannedLine>| {
         if !within_limit.get() {
             overflow.push((line, info));
@@ -926,6 +952,12 @@ pub struct Paginator {
     notes: Option<Vec<(NoteId, SourcePos)>>,
     /// The link open ([`Event::LinkStart`]).
     link: Option<LinkTarget>,
+    /// The table being read ([`Event::TableStart`]), until it is laid out.
+    table: Option<Box<table::Table>>,
+    /// The cell of the last [`Event::CellStart`], until it starts ([`Step::TableCell`]).
+    table_cell: Cell,
+    /// The run is a marker: one word with its spaces ([`Step::TableWords`]).
+    run_marker: bool,
 }
 
 impl Paginator {
@@ -974,6 +1006,9 @@ impl Paginator {
             note_depth: 0,
             notes: None,
             link: None,
+            table: None,
+            table_cell: Cell::DATA,
+            run_marker: false,
         }
     }
 
@@ -1148,6 +1183,7 @@ impl Paginator {
                 }
                 Ok(None) => {
                     self.start_waiting_chapter(batch.total);
+                    self.end_table();
                     self.steps.extend([Step::Drain, Step::Finish]);
                 }
                 Ok(Some(located)) => {
@@ -1177,6 +1213,12 @@ impl Paginator {
                     notes.push((NoteId::new(pos.spine, id), pos));
                 }
             }
+            Event::NoteRef { spine, id } if self.table.as_ref().is_some_and(|table| table.reading()) => {
+                self.link = None;
+                if let Some(table) = self.table.as_mut() {
+                    table.mark_note(NoteId::new(spine, id));
+                }
+            }
             Event::NoteRef { spine, id } => {
                 if let Some(block) = self.block.as_mut().filter(|_| self.open.is_some()) {
                     block.mark_note(NoteId::new(spine, id));
@@ -1193,13 +1235,21 @@ impl Paginator {
                     Link::Internal { spine, id } => LinkTarget::Internal(NoteId::new(spine, id)),
                     Link::External(url) => LinkTarget::External(url.into()),
                 };
-                if let Some(block) = self.block.as_mut() {
-                    block.start_link(target.clone());
+                match self.table.as_mut().filter(|table| table.reading()) {
+                    Some(table) => table.start_link(target.clone()),
+                    None => {
+                        if let Some(block) = self.block.as_mut() {
+                            block.start_link(target.clone());
+                        }
+                    }
                 }
                 self.link = Some(target);
             }
             Event::LinkEnd => {
-                if self.link.take().is_some()
+                if let Some(table) = self.table.as_mut().filter(|table| table.reading()) {
+                    table.end_link();
+                    self.link = None;
+                } else if self.link.take().is_some()
                     && let Some(block) = self.block.as_mut()
                 {
                     block.end_link();
@@ -1222,6 +1272,9 @@ impl Paginator {
             if pos.spine > 0 {
                 self.anchors.get_or_insert_default().reach_part(pos.spine, page);
             }
+        }
+        if self.table.is_some() && self.take_in_table(&event, pos) {
+            return;
         }
         match event {
             Event::Language(tag) => {
@@ -1351,6 +1404,88 @@ impl Paginator {
             Event::PageBreak => self.steps.extend([Step::Drain, Step::PageBreak]),
             Event::BlockEnd => self.end_block(),
             Event::Anchor(id) => self.anchors.get_or_insert_default().defer(pos.spine, id, page),
+            Event::TableStart => self.start_table(),
+            Event::NoteRef { .. }
+            | Event::NoteStart(_)
+            | Event::NoteEnd
+            | Event::LinkStart(_)
+            | Event::LinkEnd
+            | Event::Target(_)
+            | Event::RowStart
+            | Event::CellStart(_)
+            | Event::CellEnd
+            | Event::RowEnd
+            | Event::TableEnd => {}
+        }
+    }
+
+    /// [`Self::take_flow`] for an event while a table is open; false for an event that goes on
+    /// as anywhere else.
+    fn take_in_table(&mut self, event: &Event, pos: SourcePos) -> bool {
+        let Some(table) = self.table.as_mut() else { return false };
+        if table.ended {
+            return false;
+        }
+        if table.is_text() {
+            // Paragraphs: a cell is a block.
+            match event {
+                Event::CellStart(_) => {
+                    self.end_block();
+                    self.opening = Block::PARAGRAPH;
+                    self.steps.push_back(Step::Open);
+                }
+                Event::CellEnd => self.end_block(),
+                Event::TableEnd => self.end_table(),
+                Event::TableStart | Event::RowStart | Event::RowEnd => {}
+                _ => return false,
+            }
+            return true;
+        }
+        match *event {
+            Event::TableStart => {}
+            Event::RowStart => table.start_row(),
+            Event::CellStart(cell) => {
+                if !table.has_cell_room() {
+                    self.steps.push_back(Step::Table);
+                }
+                self.table_cell = cell;
+                self.steps.push_back(Step::TableCell);
+            }
+            Event::CellEnd => table.end_cell(),
+            Event::RowEnd => table.end_row(),
+            Event::TableEnd => self.end_table(),
+            Event::Run { text, style, glue } => {
+                debug_assert!(text.len() <= MAX_RUN_BYTES, "a run of {} bytes", text.len());
+                self.run.clear();
+                self.run.extend_from_slice(text);
+                self.cursor = 0;
+                self.set_run_style(style);
+                self.run_glue = glue && text.first().is_some_and(|byte| *byte != b' ');
+                (self.run_pos, self.run_marker) = (pos, false);
+                self.steps.push_back(Step::TableWords);
+            }
+            Event::Marker { text, style } => {
+                debug_assert!(text.len() <= MAX_RUN_BYTES, "a marker of {} bytes", text.len());
+                self.run.clear();
+                self.run.extend_from_slice(text);
+                self.cursor = 0;
+                self.set_run_style(style);
+                (self.run_pos, self.run_marker, self.run_glue) = (pos, true, false);
+                self.steps.push_back(Step::TableWords);
+            }
+            Event::LineBreak | Event::BlockStart(_) | Event::BlockEnd | Event::EmptyLine => table.add_break(),
+            Event::SoftBreak
+            | Event::SpaceBelow(_)
+            | Event::Chapter(_)
+            | Event::ChapterStart
+            | Event::TitleStart
+            | Event::TitleEnd => {}
+            // What a table cannot hold ends it.
+            Event::Image(_) | Event::PageBreak => {
+                self.end_table();
+                return false;
+            }
+            Event::Language(_) | Event::Direction(_) | Event::Anchor(_) => return false,
             Event::NoteRef { .. }
             | Event::NoteStart(_)
             | Event::NoteEnd
@@ -1358,6 +1493,7 @@ impl Paginator {
             | Event::LinkEnd
             | Event::Target(_) => {}
         }
+        true
     }
 
     /// The steps that lay out the words of the open block so far and go on with it in a fresh
@@ -1698,6 +1834,55 @@ impl Paginator {
                     self.start_waiting_chapter(batch.total);
                     if !within_limit {
                         return Outcome::Full;
+                    }
+                }
+                Step::Table => {
+                    if !self.place_table(batch, measure) {
+                        self.steps.push_front(Step::Table);
+                        return Outcome::Full;
+                    }
+                }
+                Step::TableCell => match self.table.as_mut() {
+                    Some(table) if table.reading() => table.start_cell(self.table_cell),
+                    Some(table) if table.is_text() => {
+                        // The bounds turned the table into paragraphs: the cell is a block.
+                        self.end_block();
+                        self.opening = Block::PARAGRAPH;
+                        self.steps.push_front(Step::Open);
+                    }
+                    _ => {}
+                },
+                Step::TableWords => {
+                    if !self.table.as_ref().is_some_and(|table| table.reading()) {
+                        // The bounds turned the table into paragraphs: the words go to a block.
+                        self.steps.push_front(if self.run_marker { Step::Marker } else { Step::Words });
+                        continue;
+                    }
+                    self.block_size = 0;
+                    let face = self.run_face(measure);
+                    let marker = self.run_marker;
+                    while let Some((start, end)) = if marker {
+                        Some((0, self.run.len())).filter(|_| self.cursor == 0)
+                    } else {
+                        next_word(&self.run, self.cursor as usize)
+                    } {
+                        let Some(table) = self.table.as_mut() else { break };
+                        if !table.has_room(end - start) {
+                            // The rows kept are laid out first.
+                            self.steps.push_front(Step::TableWords);
+                            self.steps.push_front(Step::Table);
+                            break;
+                        }
+                        let pos = self.word_pos(start);
+                        if let Some(anchors) = self.anchors.as_deref_mut() {
+                            anchors.note_word(pos);
+                        }
+                        let joined =
+                            std::mem::take(&mut self.run_glue) && start == 0 && self.settings.typesetting.joined_runs;
+                        if let Some(table) = self.table.as_mut() {
+                            table.add_word(&self.run[start..end], face, joined, pos);
+                        }
+                        self.cursor = u32::try_from(end).unwrap_or(u32::MAX);
                     }
                 }
                 Step::Finish => {
