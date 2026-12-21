@@ -2294,8 +2294,10 @@ fn table_events_outside_a_table_and_pictures_inside_one_do_no_harm() {
     events.extend([Owned::CellEnd, Owned::RowEnd, Owned::TableEnd, Owned::TableStart, Owned::TableStart]);
     events.extend([Owned::Run("stray".into(), InlineStyle::REGULAR), picture(1, 20, 20)]);
     events.extend([Owned::CellStart(Cell::DATA), Owned::Run("after".into(), InlineStyle::REGULAR), Owned::TableEnd]);
+    // Words after a table with no block of their own (a flat HTML block) are laid out.
+    events.push(Owned::Run("tail".into(), InlineStyle::REGULAR));
     let pages = paginate(events.clone(), table_config(), 0);
     let shown: Vec<String> = shown_words(&pages).into_iter().map(|(word, _)| word).collect();
-    assert_eq!(shown, ["loose", "stray", "after"]);
+    assert_eq!(shown, ["loose", "stray", "after", "tail"]);
     assert!(pages.iter().any(|page| page.elements.iter().any(|element| matches!(element, PageElement::Image { .. }))));
 }
