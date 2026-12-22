@@ -369,11 +369,11 @@ struct Carried {
 }
 
 /// Names the file of a picture by the handle its image sink gave it.
-type ImageNames = dyn Fn(ImageHandle) -> String;
+type ImageNames = dyn Fn(ImageHandle) -> String + Send;
 
 /// Finds the pattern file of a language tag that is not built in
 /// ([`Paginator::with_pattern_files`]).
-type PatternFiles = dyn FnMut(&str) -> Option<Arc<PatternFile>>;
+type PatternFiles = dyn FnMut(&str) -> Option<Arc<PatternFile>> + Send;
 
 /// What one `paginate` call needs to place lines.
 struct Batch<'a> {
@@ -1062,7 +1062,7 @@ impl Paginator {
 
     /// Names the file a page shows for a picture: the `path` of its [`PageElement::Image`].
     /// Without it the path is the handle in 16 hexadecimal digits.
-    pub fn with_image_names(mut self, names: impl Fn(ImageHandle) -> String + 'static) -> Self {
+    pub fn with_image_names(mut self, names: impl Fn(ImageHandle) -> String + Send + 'static) -> Self {
         self.image_names = Some(Box::new(names));
         self
     }
@@ -1071,7 +1071,7 @@ impl Paginator {
     /// [`Event::Language`] whose tag names no built-in language asks `find` for a pattern file
     /// with the tag as the event gives it. Without it, or when `find` has none, only explicit
     /// hyphens break the words of that language.
-    pub fn with_pattern_files(mut self, find: impl FnMut(&str) -> Option<Arc<PatternFile>> + 'static) -> Self {
+    pub fn with_pattern_files(mut self, find: impl FnMut(&str) -> Option<Arc<PatternFile>> + Send + 'static) -> Self {
         self.pattern_files = Some(Box::new(find));
         self
     }
@@ -1988,7 +1988,7 @@ impl<S: EventSource> Paginated<S> {
     }
 
     /// Names the file a page shows for a picture; see [`Paginator::with_image_names`].
-    pub fn with_image_names(mut self, names: impl Fn(ImageHandle) -> String + 'static) -> Self {
+    pub fn with_image_names(mut self, names: impl Fn(ImageHandle) -> String + Send + 'static) -> Self {
         self.paginator = self.paginator.with_image_names(names);
         self
     }
@@ -2001,7 +2001,7 @@ impl<S: EventSource> Paginated<S> {
 
     /// Finds the patterns of languages that are not built in; see
     /// [`Paginator::with_pattern_files`].
-    pub fn with_pattern_files(mut self, find: impl FnMut(&str) -> Option<Arc<PatternFile>> + 'static) -> Self {
+    pub fn with_pattern_files(mut self, find: impl FnMut(&str) -> Option<Arc<PatternFile>> + Send + 'static) -> Self {
         self.paginator = self.paginator.with_pattern_files(find);
         self
     }
