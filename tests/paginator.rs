@@ -2486,8 +2486,7 @@ fn pattern_file() -> std::sync::Arc<paperust_hyphen::PatternFile> {
 
 #[test]
 fn languages_that_are_not_built_in_take_their_pattern_file() {
-    use std::cell::RefCell;
-    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
     // 12 letters and a space leave room for `abcde` and its hyphen, not for `abcdefgh`.
     let book = |language| {
         let mut events = vec![Owned::Language(language)];
@@ -2495,18 +2494,18 @@ fn languages_that_are_not_built_in_take_their_pattern_file() {
         events
     };
     let lay_out = |language, hyphenation| {
-        let asked = Rc::new(RefCell::new(Vec::new()));
-        let found = Rc::clone(&asked);
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let found = Arc::clone(&asked);
         let mut parser = Paginated::new(Script::new(book(language)), LayoutSettings { hyphenation, ..config() })
             .with_pattern_files(move |tag| {
-                found.borrow_mut().push(tag.to_string());
+                found.lock().unwrap().push(tag.to_string());
                 (tag == "pl-PL").then(pattern_file)
             });
         let mut pages = Vec::new();
         while parser.has_more_content() {
             assert!(parser.parse_pages(&Monospace, &mut |page| pages.push(page), 10, &mut || false));
         }
-        let asked = asked.borrow().clone();
+        let asked = asked.lock().unwrap().clone();
         (lines(&pages), asked)
     };
     let (with_file, asked) = lay_out("pl-PL", true);
