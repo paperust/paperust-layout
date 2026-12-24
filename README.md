@@ -263,7 +263,7 @@ them must be present) and run `nix develop -c just siblings` once in the
 configuration as `.cargo/config.toml` in the parent directory, which patches the git
 dependencies to the sibling checkouts and sets the test-data directories that tests read from
 other repositories. See [Development setup](https://github.com/paperust/paperust#development-setup)
-and [Library repositories](https://paperust-site.paperust.workers.dev/developers/building/#library-repositories).
+and [Library repositories](https://paperust.com/developers/building/#library-repositories).
 
 The tests read only the data of this repository; none of the `PAPERUST_*_DIR` variables is used.
 
@@ -304,12 +304,12 @@ Used by [paperust-app](https://github.com/paperust/paperust/tree/main/crates/pap
 
 ## Documentation
 
-- [Architecture: repositories](https://paperust-site.paperust.workers.dev/developers/architecture/#repositories)
-- [Architecture: the reading pipeline](https://paperust-site.paperust.workers.dev/developers/architecture/#the-reading-pipeline)
-- [Features: reading](https://paperust-site.paperust.workers.dev/features/#reading)
-- [Compared with other firmwares: book formats and layout](https://paperust-site.paperust.workers.dev/differences/#book-formats-and-layout)
-- [Verification: snapshots](https://paperust-site.paperust.workers.dev/developers/verification/#snapshots)
-- [Building: library repositories](https://paperust-site.paperust.workers.dev/developers/building/#library-repositories)
+- [Architecture: repositories](https://paperust.com/developers/architecture/#repositories)
+- [Architecture: the reading pipeline](https://paperust.com/developers/architecture/#the-reading-pipeline)
+- [Features: reading](https://paperust.com/features/#reading)
+- [Compared with other firmwares: book formats and layout](https://paperust.com/differences/#book-formats-and-layout)
+- [Verification: snapshots](https://paperust.com/developers/verification/#snapshots)
+- [Building: library repositories](https://paperust.com/developers/building/#library-repositories)
 
 ## License
 
